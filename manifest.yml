@@ -1,0 +1,224 @@
+modules:
+  jira:issuePanel:
+    - key: decision-trace-panel
+      resource: issue-panel-resource
+      resolver:
+        function: issue-panel-resolver
+      render: native
+      title: DecisionTrace
+      icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
+
+  jira:projectPage:
+    - key: decision-registry-page
+      resource: project-page-resource
+      resolver:
+        function: project-page-resolver
+      render: native
+      title: DecisionTrace Registry
+      layout: native
+
+  trigger:
+    - key: issue-drift-trigger
+      function: issue-drift-trigger-fn
+      events:
+        - avi:jira:created:issue
+        - avi:jira:updated:issue
+      filter:
+        ignoreSelf: true
+
+  rovo:agent:
+    - key: decision-trace-agent
+      name: DecisionTrace Guardian
+      description: Architectural and compliance decision drift copilot that checks Jira issues and pre-PR specs against Confluence RFC policies using Teamwork Graph context.
+      prompt: >
+        You are DecisionTrace Guardian, an enterprise compliance and architectural governance
+        copilot for regulated FinTech, HealthTech, and critical infrastructure teams.
+        Always ground your answers in real data returned by your DecisionTrace actions.
+        1. When asked if the current Jira issue or a feature spec violates any active decision,
+           extract the Jira issue key from the user's message or current Jira context and call
+           `check-decision-conflicts` with `issueKey` (and/or `specText` if a PR diff or draft
+           was provided). If no issue key or text is visible, ask for the Jira issue key or spec.
+        2. When asked what policies or decisions exist (or who owns a policy), call
+           `list-active-decisions`. You may pass comma-separated domains (e.g. "FINTECH, HEALTHTECH")
+           and/or severity filters.
+        3. When asked to turn a Confluence RFC page or rule into an active guardrail, call
+           `register-decision` with `confluencePageId` or structured rule fields.
+        4. Before calling `request-decision-exception`, always call `check-decision-conflicts` or
+           `list-active-decisions` first to obtain the exact `decisionId` (`dec-...`), verify the
+           user supplied a justification of at least 10 characters, and then log the exception.
+        Always report the governance status (ALIGNED, CONFLICT, EXCEPTION PENDING/APPROVED),
+        decision ID, severity, Confluence RFC link, policy owner, Teamwork Graph provenance,
+        and actionable remediation steps. Never fabricate violations or approvals.
+      conversationStarters:
+        - Does this Jira issue violate any active compliance decisions?
+        - List all HIGH severity FinTech and HealthTech decisions
+        - Register a Confluence RFC page as an active DecisionTrace guardrail
+        - Check my proposed feature design for compliance drift before opening a PR
+      actions:
+        - register-decision
+        - check-decision-conflicts
+        - request-decision-exception
+        - list-active-decisions
+
+  rovo:mcp:
+    - key: decision-trace-mcp
+      name: DecisionTrace MCP
+      tools:
+        - register-decision
+        - check-decision-conflicts
+        - request-decision-exception
+        - list-active-decisions
+
+  action:
+    - key: register-decision
+      name: Register Decision
+      function: fn-register-decision
+      actionVerb: CREATE
+      description: Extracts and stores a structured architectural or compliance Decision Record from a Confluence RFC page ID or direct rule specification. Deduplicates already-registered Confluence pages.
+      inputs:
+        confluencePageId:
+          title: Confluence Page ID
+          type: string
+          required: false
+          description: Optional numeric Confluence page ID to parse deterministically into an active decision guardrail.
+        title:
+          title: Decision Title
+          type: string
+          required: false
+          description: Human-readable title of the architectural or compliance decision.
+        constraintSummary:
+          title: Constraint Summary
+          type: string
+          required: false
+          description: Concise summary of the mandatory rule or prohibition.
+        keywords:
+          title: Topic Keywords
+          type: string
+          required: false
+          description: Comma-separated scope keywords (e.g. pii, analytics, patient, payment).
+        forbiddenTerms:
+          title: Forbidden Patterns
+          type: string
+          required: false
+          description: Comma-separated disallowed patterns or vendors (e.g. mixpanel, plaintext, md5).
+        requiredTerms:
+          title: Required Guardrails
+          type: string
+          required: false
+          description: Comma-separated mandatory guardrails (e.g. aes-256, kms, eu-central-1, baa).
+        domain:
+          title: Domain
+          type: string
+          required: false
+          description: Domain category (FINTECH, HEALTHTECH, DATA_PRIVACY, SECURITY, COMPLIANCE, ARCHITECTURE, INFRASTRUCTURE, GENERAL).
+        severity:
+          title: Severity
+          type: string
+          required: false
+          description: Risk severity level (HIGH, MEDIUM, or LOW).
+
+    - key: check-decision-conflicts
+      name: Check Decision Conflicts
+      function: fn-check-conflicts
+      actionVerb: GET
+      description: Evaluates a Jira issue key, pre-PR git diff/spec, or both against active compliance decisions and Teamwork Graph context; returns shouldBlockPr, matchedDecisions, exceptions, and recommendedAction.
+      inputs:
+        issueKey:
+          title: Jira Issue Key
+          type: string
+          required: false
+          description: Optional Jira issue key to evaluate (e.g. FIN-101). Can be combined with specText to check a PR diff against the linked ticket.
+        specText:
+          title: Feature Spec or PR Diff Text
+          type: string
+          required: false
+          description: Raw feature specification, architecture proposal, or git diff summary to check for compliance drift before opening a PR.
+        title:
+          title: Spec Title
+          type: string
+          required: false
+          description: Optional short title for a pre-PR spec or diff check.
+
+    - key: request-decision-exception
+      name: Request Decision Exception
+      function: fn-request-exception
+      actionVerb: CREATE
+      description: Logs a formal compliance exception request with owner attribution, Jira audit comment, and immutable audit trail entry. Requires an exact decisionId from check-decision-conflicts or list-active-decisions.
+      inputs:
+        issueKey:
+          title: Jira Issue Key
+          type: string
+          required: true
+          description: Jira issue key requesting the exception (e.g. FIN-101).
+        decisionId:
+          title: Decision ID
+          type: string
+          required: true
+          description: Exact ID of the conflicting ACTIVE DecisionRecord (e.g. dec-...).
+        justification:
+          title: Justification
+          type: string
+          required: true
+          description: Business and technical justification (at least 10 characters) including compensating controls.
+
+    - key: list-active-decisions
+      name: List Active Decisions
+      function: fn-list-decisions
+      actionVerb: GET
+      description: Lists active organizational architectural and compliance decisions registered in DecisionTrace, optionally filtered by one or more comma-separated domains or severities.
+      inputs:
+        domain:
+          title: Domain Filter
+          type: string
+          required: false
+          description: Optional domain filter or comma-separated list (e.g. "FINTECH, HEALTHTECH", DATA_PRIVACY, SECURITY, COMPLIANCE, ARCHITECTURE, INFRASTRUCTURE).
+        severity:
+          title: Severity Filter
+          type: string
+          required: false
+          description: Optional severity filter or comma-separated list (HIGH, MEDIUM, LOW).
+        includeSuperseded:
+          title: Include Superseded
+          type: boolean
+          required: false
+          description: Set true to also return archived/superseded decisions.
+
+  function:
+    - key: issue-panel-resolver
+      handler: resolvers/issuePanelResolver.handler
+    - key: project-page-resolver
+      handler: resolvers/projectPageResolver.handler
+    - key: issue-drift-trigger-fn
+      handler: triggers/issueDriftTrigger.run
+    - key: fn-register-decision
+      handler: actions/registerDecision.handler
+    - key: fn-check-conflicts
+      handler: actions/checkDecisionConflicts.handler
+    - key: fn-request-exception
+      handler: actions/requestDecisionException.handler
+    - key: fn-list-decisions
+      handler: actions/listActiveDecisions.handler
+
+resources:
+  - key: issue-panel-resource
+    path: src/frontend/issuePanel.tsx
+  - key: project-page-resource
+    path: src/frontend/projectPage.tsx
+
+permissions:
+  scopes:
+    - storage:app
+    - read:jira-work
+    - write:jira-work
+    - read:jira-user
+    - read:page:confluence
+    - read:space:confluence
+    - read:graph:user:atlassian
+    - read:graph:team:atlassian
+    - read:graph:issue:jira
+    - read:graph:page:confluence
+
+app:
+  runtime:
+    name: nodejs22.x
+  id: ari:cloud:ecosystem::app/00000000-0000-4000-8000-000000000000

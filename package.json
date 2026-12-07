@@ -1,0 +1,29 @@
+{
+  "name": "decisiontrace",
+  "version": "1.0.0",
+  "description": "DecisionTrace — Architectural & Compliance Decision Drift Engine for Atlassian Forge (Codegeist 2026)",
+  "private": true,
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test \"tests/**/*.test.ts\"",
+    "lint": "forge lint",
+    "deploy:dev": "forge deploy -e development",
+    "seed": "node --experimental-strip-types scripts/seedDemoData.ts"
+  },
+  "dependencies": {
+    "@forge/api": "8.6.0",
+    "@forge/bridge": "7.5.0",
+    "@forge/kvs": "2.1.4",
+    "@forge/react": "12.6.1",
+    "@forge/resolver": "2.0.2",
+    "react": "18.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "22.15.3",
+    "@types/react": "18.3.20",
+    "typescript": "5.8.3"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  }
+}
