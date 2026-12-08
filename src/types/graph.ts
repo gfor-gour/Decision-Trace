@@ -23,6 +23,8 @@ export interface TeamworkGraphSummary {
   relatedIssues: GraphNodeRef[];
   teams: GraphNodeRef[];
   pageOwners: GraphNodeRef[];
+  pageContributors?: GraphNodeRef[];
+  escalationPathCount?: number;
   queriedAt: string;
   diagnosticNote?: string;
 }

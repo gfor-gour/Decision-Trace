@@ -1,13 +1,15 @@
 import {
-  appendAuditEvent,
+  getCurrentExceptions,
+  getRegistryVersion,
   listDecisions,
   listExceptionsForIssue,
   saveScanResult,
 } from '../storage/decisionStore';
-import type { DecisionRecord, ScanResult, ScanTriggerSource, TeamworkGraphSummary } from '../types';
-import { evaluateTextAgainstDecisions } from './decisionEngine';
-import { fetchJiraIssue } from './jiraService';
-import { gatherTeamworkGraphContext } from './teamworkGraphService';
+import type { DecisionRecord, ScanResult, ScanTriggerSource } from '../types';
+import { evaluateTextAgainstDecisions, recomputeScanStatus } from './decisionEngine';
+import { listVisibleDecisions } from './governanceAuthorization';
+import { fetchJiraIssue, getIssueReviewFingerprint, type JiraIssueDetails } from './jiraService';
+import { emptyTeamworkGraphContext, enrichPolicyFindings } from './teamworkGraphService';
 
 export interface ScanIssueOptions {
   issueKey: string;
@@ -17,105 +19,107 @@ export interface ScanIssueOptions {
   cloudId?: string;
   installContext?: string;
   authMode?: 'user' | 'app';
-  /** Optional additional spec or PR diff text evaluated alongside the Jira issue content. */
   extraSpecText?: string;
-  /** Optional preloaded decisions & graph context to avoid redundant calls in batch scans. */
+  /** Optional already-fetched Jira issue snapshot to avoid redundant Jira reads. */
+  preloadedIssue?: JiraIssueDetails;
+  /** Only pass decisions already authorized for the caller. */
   preloadedDecisions?: DecisionRecord[];
-  preloadedGraphContext?: TeamworkGraphSummary;
-  /** When true, KVS cache/audit writes are non-fatal (used by read-only GET actions). */
-  nonFatalPersistence?: boolean;
+  /** Read-only checks from Jira, Rovo or MCP never publish shared snapshots. */
+  readOnly?: boolean;
+  includeOwnership?: boolean;
+}
+
+export type ScanBatchTarget =
+  | string
+  | JiraIssueDetails
+  | { key: string; combinedEvaluationText?: string };
+
+function isPreloadedIssue(target: ScanBatchTarget): target is JiraIssueDetails {
+  return (
+    typeof target !== 'string' &&
+    'id' in target &&
+    'summary' in target &&
+    typeof target.combinedEvaluationText === 'string'
+  );
 }
 
 export async function scanJiraIssueForDrift(
   options: ScanIssueOptions
 ): Promise<ScanResult | undefined> {
   const authMode = options.authMode ?? (options.triggeredBy === 'TRIGGER' ? 'app' : 'user');
-  const [issue, activeDecisions, exceptions] = await Promise.all([
-    fetchJiraIssue(options.issueKey, authMode),
-    options.preloadedDecisions ? Promise.resolve(options.preloadedDecisions) : listDecisions(false),
-    listExceptionsForIssue(options.issueKey),
+  const canPublish = authMode === 'app' && !options.readOnly && !options.extraSpecText?.trim();
+  const registryVersion = canPublish ? await getRegistryVersion() : undefined;
+  const [issue, activeDecisions] = await Promise.all([
+    options.preloadedIssue
+      ? Promise.resolve(options.preloadedIssue)
+      : fetchJiraIssue(options.issueKey, authMode),
+    options.preloadedDecisions
+      ?? (authMode === 'user' ? listVisibleDecisions() : listDecisions(false)),
   ]);
+  if (!issue) return undefined;
 
-  if (!issue) {
-    return undefined;
-  }
-
-  const decisionPageIds = activeDecisions
-    .map((d) => d.confluencePageId)
-    .filter((id): id is string => Boolean(id));
-
-  const graphContext =
-    options.preloadedGraphContext ??
-    (await gatherTeamworkGraphContext({
-      accountId: options.actorAccountId,
-      cloudId: options.cloudId,
-      installContext: options.installContext,
-      decisionPageIds,
-      allowUserContext: authMode === 'user',
-    }));
-
-  const evaluationText = options.extraSpecText?.trim()
-    ? `${issue.combinedEvaluationText}\n\nProposed Spec / Diff:\n${options.extraSpecText.trim()}`
-    : issue.combinedEvaluationText;
+  const extraSpec = options.extraSpecText?.trim();
+  const reviewFingerprint = getIssueReviewFingerprint(issue);
 
   const evaluation = evaluateTextAgainstDecisions({
     targetLabel: issue.key,
-    text: evaluationText,
+    text: extraSpec
+      ? `${issue.combinedEvaluationText}\n\nProposed Spec / Diff:\n${extraSpec}`
+      : issue.combinedEvaluationText,
     decisions: activeDecisions,
-    exceptions,
-    graphContext,
   });
+
+  const includeHistory = authMode === 'user' && !options.readOnly && options.includeOwnership !== false && !extraSpec;
+  const [currentExceptions, history] = await Promise.all([
+    getCurrentExceptions(issue.key, extraSpec ? undefined : reviewFingerprint, evaluation.matchedDecisions),
+    includeHistory ? listExceptionsForIssue(issue.key) : [],
+  ]);
+  const verdict = evaluation.matchedDecisions.length
+    ? recomputeScanStatus(evaluation.matchedDecisions, currentExceptions, { issueKey: issue.key, reviewFingerprint })
+    : evaluation;
+  const visibleDecisionIds = new Set(activeDecisions.map((decision) => decision.id));
+  const exceptionsById = new Map(history
+    .filter((exception) => visibleDecisionIds.has(exception.decisionId))
+    .map((exception) => [exception.id, exception]));
+  for (const exception of currentExceptions) exceptionsById.set(exception.id, exception);
+
+  const { matchedDecisions, graphContext } = authMode === 'user' && options.includeOwnership !== false
+    ? await enrichPolicyFindings(evaluation.matchedDecisions, options)
+    : {
+        matchedDecisions: evaluation.matchedDecisions,
+        graphContext: emptyTeamworkGraphContext('Open the Jira issue panel for source ownership.'),
+      };
 
   const scanResult: ScanResult = {
     issueKey: issue.key,
+    issueId: issue.id,
+    issueUpdatedAt: issue.updatedAt,
     issueSummary: issue.summary,
-    status: evaluation.status,
-    exceptionState: evaluation.exceptionState,
-    matchedDecisions: evaluation.matchedDecisions,
-    activeExceptionIds: evaluation.activeExceptionIds,
-    exceptions,
+    status: verdict.status,
+    exceptionState: verdict.exceptionState,
+    matchedDecisions,
+    activeExceptionIds: verdict.activeExceptionIds,
+    exceptions: [...exceptionsById.values()].sort((left, right) => right.createdAt.localeCompare(left.createdAt)),
     graphContext,
     evaluatedDecisionCount: evaluation.evaluatedDecisionCount,
     scannedAt: new Date().toISOString(),
     triggeredBy: options.triggeredBy,
+    registryVersion,
+    reviewFingerprint: extraSpec ? undefined : reviewFingerprint,
   };
 
-  try {
-    // Do not overwrite cached Jira issue scan when evaluating an ad-hoc extra PR diff
-    if (!options.extraSpecText?.trim()) {
-      await saveScanResult(scanResult);
-    }
-
-    await appendAuditEvent({
-      eventType: evaluation.matchedDecisions.length > 0 ? 'CONFLICT_DETECTED' : 'SCAN_COMPLETED',
-      issueKey: issue.key,
-      actorAccountId: options.actorAccountId,
-      actorDisplayName: options.actorDisplayName,
-      metadata: {
-        status: evaluation.status,
-        conflictCount: evaluation.matchedDecisions.length,
-        evaluatedDecisions: evaluation.evaluatedDecisionCount,
-        graphSource: graphContext.source,
-        triggeredBy: options.triggeredBy,
-      },
-    });
-  } catch (persistError) {
-    console.error(`[scanOrchestrator] Persistence warning for ${issue.key}:`, persistError);
-    if (!options.nonFatalPersistence) {
-      throw persistError;
-    }
+  if (canPublish) {
+    // The shared snapshot has no user-derived Graph data or duplicate exception history.
+    // Omit per-scan audit noise (decisionId-less events are filtered out by visibility guards).
+    await saveScanResult({ ...scanResult, exceptions: [] });
   }
 
   return scanResult;
 }
 
-/**
- * Efficiently scans multiple issues in a Jira project by loading active decisions and
- * Teamwork Graph context once, then evaluating issues with bounded concurrency to stay
- * well within Forge's 25-second invocation timeout.
- */
+/** Reuse the caller's visible policy set and preloaded Jira issues to bound latency. */
 export async function scanProjectIssuesBatch(options: {
-  issueKeys: string[];
+  issueKeys: ScanBatchTarget[];
   actorAccountId: string;
   actorDisplayName?: string;
   cloudId?: string;
@@ -123,43 +127,31 @@ export async function scanProjectIssuesBatch(options: {
 }): Promise<ScanResult[]> {
   if (options.issueKeys.length === 0) return [];
 
-  const activeDecisions = await listDecisions(false);
-  const decisionPageIds = activeDecisions
-    .map((d) => d.confluencePageId)
-    .filter((id): id is string => Boolean(id));
-
-  const graphContext = await gatherTeamworkGraphContext({
-    accountId: options.actorAccountId,
-    cloudId: options.cloudId,
-    installContext: options.installContext,
-    decisionPageIds,
-    allowUserContext: true,
-  });
-
-  const results: ScanResult[] = [];
+  const activeDecisions = await listVisibleDecisions();
+  const scans: ScanResult[] = [];
   const chunkSize = 4;
-
   for (let i = 0; i < options.issueKeys.length; i += chunkSize) {
     const chunk = options.issueKeys.slice(i, i + chunkSize);
-    const settled = await Promise.all(
-      chunk.map((issueKey) =>
-        scanJiraIssueForDrift({
-          issueKey,
-          triggeredBy: 'USER_PANEL',
-          actorAccountId: options.actorAccountId,
-          actorDisplayName: options.actorDisplayName,
-          cloudId: options.cloudId,
-          installContext: options.installContext,
-          authMode: 'user',
-          preloadedDecisions: activeDecisions,
-          preloadedGraphContext: graphContext,
-        })
-      )
-    );
-    for (const scan of settled) {
-      if (scan) results.push(scan);
+    const settled = await Promise.allSettled(chunk.map((target) => {
+      const preloadedIssue = isPreloadedIssue(target) ? target : undefined;
+      const issueKey = typeof target === 'string' ? target : target.key;
+      return scanJiraIssueForDrift({
+        issueKey,
+        triggeredBy: 'USER_PANEL',
+        actorAccountId: options.actorAccountId,
+        actorDisplayName: options.actorDisplayName,
+        cloudId: options.cloudId,
+        installContext: options.installContext,
+        preloadedIssue,
+        preloadedDecisions: activeDecisions,
+        includeOwnership: false,
+      });
+    }));
+    for (const result of settled) {
+      if (result.status === 'fulfilled' && result.value) scans.push(result.value);
+      else if (result.status === 'rejected') console.warn('[scanOrchestrator] Project scan item could not be evaluated');
     }
   }
-
-  return results;
+  if (scans.length === 0) throw new Error('Project issues could not be evaluated.');
+  return scans;
 }

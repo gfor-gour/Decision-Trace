@@ -4,6 +4,8 @@ import { evaluateTextAgainstDecisions } from '../src/services/decisionEngine.ts'
 import type { DecisionRecord, ExceptionRecord, TeamworkGraphSummary } from '../src/types/index.ts';
 
 const NOW = '2026-12-08T00:00:00.000Z';
+const EXPIRES_AT = '2026-12-22T00:00:00.000Z';
+const REVIEW_FINGERPRINT = 'reviewed-issue-content';
 
 const SAMPLE_DECISIONS: DecisionRecord[] = [
   {
@@ -127,12 +129,41 @@ describe('DecisionTrace Deterministic Conflict Engine', () => {
   it('evaluates ALIGNED when ticket touches regulated scope AND satisfies required guardrails', () => {
     const result = evaluateTextAgainstDecisions({
       targetLabel: 'GFG-4',
-      text: 'Implement PCI-DSS checkout flow using Stripe Vault tokenization and strict idempotency keys. Encrypt customer PII at rest using AES-256 via AWS KMS with zero external analytics.',
+      text: 'Implement PCI-DSS checkout using Stripe Vault tokenization and idempotency keys. Customer PII is encrypted at rest using AES-256 via AWS KMS with zero external analytics.',
       decisions: SAMPLE_DECISIONS,
     });
 
     assert.equal(result.status, 'ALIGNED');
     assert.equal(result.matchedDecisions.length, 0);
+  });
+
+  it('reports partial coverage as a finding for each missing required control', () => {
+    const result = evaluateTextAgainstDecisions({
+      targetLabel: 'FIN-4',
+      text: 'Implement PCI-DSS checkout using tokenization.',
+      decisions: SAMPLE_DECISIONS,
+    });
+
+    assert.equal(result.status, 'CONFLICT');
+    assert.deepEqual(result.matchedDecisions[0]?.findings?.map(({ matchType, terms }) => ({ matchType, terms })), [
+      { matchType: 'MISSING_REQUIRED_GUARDRAIL', terms: ['vault', 'idempotency'] },
+    ]);
+  });
+
+  it('distinguishes an empty registry and blank work from no drift', () => {
+    const input = {
+      targetLabel: 'FIN-4',
+      text: 'Implement PCI-DSS checkout.',
+      decisions: SAMPLE_DECISIONS.filter((decision) => decision.status === 'SUPERSEDED'),
+    };
+    const emptyRegistry = evaluateTextAgainstDecisions(input);
+    assert.equal(emptyRegistry.status, 'NO_POLICIES');
+    assert.equal(emptyRegistry.evaluatedDecisionCount, 0);
+    assert.equal(evaluateTextAgainstDecisions({
+      ...input,
+      text: '  ',
+      decisions: SAMPLE_DECISIONS,
+    }).status, 'UNSCANNED');
   });
 
   it('prevents false positives from partial word collisions (panel != pan, philosophy != phi)', () => {
@@ -157,6 +188,10 @@ describe('DecisionTrace Deterministic Conflict Engine', () => {
         requestedByAccountId: 'acc-dev-1',
         justification: 'Synthetic test accounts only; approved by CISO for 14 days.',
         createdAt: NOW,
+        decisionRevision: NOW,
+        reviewFingerprint: REVIEW_FINGERPRINT,
+        expiresAt: EXPIRES_AT,
+        resolvedByAccountId: 'acc-security-lead',
       },
     ];
 
@@ -165,6 +200,9 @@ describe('DecisionTrace Deterministic Conflict Engine', () => {
       text: 'Stream customer PII to Mixpanel for temporary cohort test.',
       decisions: SAMPLE_DECISIONS,
       exceptions,
+      issueKey: 'GFG-1',
+      reviewFingerprint: REVIEW_FINGERPRINT,
+      now: Date.parse(NOW),
     });
 
     assert.equal(result.status, 'EXCEPTION');
@@ -182,6 +220,8 @@ describe('DecisionTrace Deterministic Conflict Engine', () => {
         requestedByAccountId: 'acc-dev-1',
         justification: 'Need fast launch.',
         createdAt: NOW,
+        decisionRevision: NOW,
+        reviewFingerprint: REVIEW_FINGERPRINT,
       },
     ];
 
@@ -190,13 +230,16 @@ describe('DecisionTrace Deterministic Conflict Engine', () => {
       text: 'Stream customer PII to Mixpanel.',
       decisions: SAMPLE_DECISIONS,
       exceptions,
+      issueKey: 'GFG-1',
+      reviewFingerprint: REVIEW_FINGERPRINT,
+      now: Date.parse(NOW),
     });
 
     assert.equal(result.status, 'CONFLICT');
     assert.equal(result.activeExceptionIds.length, 0);
   });
 
-  it('attaches Teamwork Graph provenance and boosts confidence when RFC page is in graph context', () => {
+  it('keeps the policy verdict independent of the viewer’s Teamwork Graph context', () => {
     const graphContext: TeamworkGraphSummary = {
       available: true,
       source: 'TEAMWORK_GRAPH',
@@ -216,29 +259,39 @@ describe('DecisionTrace Deterministic Conflict Engine', () => {
       queriedAt: NOW,
     };
 
-    const result = evaluateTextAgainstDecisions({
+    const input = {
       targetLabel: 'FIN-1',
       text: 'Log customer PII events directly to Mixpanel.',
       decisions: SAMPLE_DECISIONS,
-      graphContext,
-    });
+    };
 
-    const match = result.matchedDecisions[0];
-    assert.ok(match);
-    assert.ok(match.graphProvenance?.includes('Teamwork Graph'));
-    assert.ok(match.graphProvenance?.includes('Priya Nair'));
-    assert.ok(match.confidenceScore >= 94);
+    assert.deepEqual(
+      evaluateTextAgainstDecisions({ ...input, graphContext }),
+      evaluateTextAgainstDecisions(input)
+    );
   });
 
   it('does NOT flag remediation tickets that remove forbidden vendors and enable encryption', () => {
     const result = evaluateTextAgainstDecisions({
       targetLabel: 'FIN-6',
-      text: 'Security cleanup: Remove Mixpanel tracking from customer PII onboarding and encrypt payloads with AES-256 via KMS.',
+      text: 'Security cleanup: Remove Mixpanel tracking from customer PII onboarding. Keep records encrypted at rest with AES-256 via KMS.',
       decisions: SAMPLE_DECISIONS,
     });
 
     assert.equal(result.status, 'ALIGNED');
     assert.equal(result.matchedDecisions.length, 0);
+  });
+
+  it('keeps findings for a prohibited term that also appears in remediation text', () => {
+    const result = evaluateTextAgainstDecisions({
+      targetLabel: 'FIN-6',
+      text: 'Remove Mixpanel from sign-in. Send onboarding PII to Mixpanel.',
+      decisions: SAMPLE_DECISIONS,
+    });
+    const finding = result.matchedDecisions[0]?.findings?.[0];
+
+    assert.equal(finding?.matchType, 'FORBIDDEN_PATTERN');
+    assert.deepEqual(finding.evidence, ['Mixpanel']);
   });
 
   it('detects post-negation bypasses like "AES-256 disabled" or "BAA not signed"', () => {
@@ -257,7 +310,7 @@ describe('DecisionTrace Deterministic Conflict Engine', () => {
   it('does NOT falsely trigger NEGATED_GUARDRAIL on benign phrases like "no issues with AES-256"', () => {
     const result = evaluateTextAgainstDecisions({
       targetLabel: 'FIN-8',
-      text: 'Load test verified no issues with AES-256 KMS encryption for customer PII records.',
+      text: 'Load test verified no issues with AES-256 and KMS. Customer PII records are encrypted at rest.',
       decisions: SAMPLE_DECISIONS,
     });
 
@@ -266,35 +319,230 @@ describe('DecisionTrace Deterministic Conflict Engine', () => {
   });
 
   it('distinguishes EXCEPTION PENDING from EXCEPTION APPROVED in exceptionState', () => {
-    const pendingExc: ExceptionRecord[] = [
-      {
-        id: 'exc-pending',
-        issueKey: 'FIN-1',
-        decisionId: 'dec-pii-001',
-        decisionTitle: 'RFC-001',
-        status: 'PENDING',
-        requestedByAccountId: 'acc-dev-1',
-        justification: 'Awaiting CISO signoff for synthetic test accounts.',
-        createdAt: NOW,
-      },
-    ];
-
-    const pendingRes = evaluateTextAgainstDecisions({
+    const pending: ExceptionRecord = {
+      id: 'exc-pending',
+      issueKey: 'FIN-1',
+      decisionId: 'dec-pii-001',
+      decisionTitle: 'RFC-001',
+      status: 'PENDING',
+      requestedByAccountId: 'acc-dev-1',
+      justification: 'Awaiting CISO signoff for synthetic test accounts.',
+      createdAt: NOW,
+      decisionRevision: NOW,
+      reviewFingerprint: REVIEW_FINGERPRINT,
+      expiresAt: EXPIRES_AT,
+    };
+    const input = {
       targetLabel: 'FIN-1',
       text: 'Stream customer PII to Mixpanel.',
       decisions: SAMPLE_DECISIONS,
-      exceptions: pendingExc,
-    });
+      issueKey: 'FIN-1',
+      reviewFingerprint: REVIEW_FINGERPRINT,
+      now: Date.parse(NOW),
+    };
+    const pendingRes = evaluateTextAgainstDecisions({ ...input, exceptions: [pending] });
     assert.equal(pendingRes.status, 'EXCEPTION');
     assert.equal(pendingRes.exceptionState, 'PENDING');
+    const expiredPending = evaluateTextAgainstDecisions({
+      ...input,
+      now: Date.parse(EXPIRES_AT),
+      exceptions: [pending],
+    });
+    assert.equal(expiredPending.status, 'CONFLICT');
+    assert.deepEqual(expiredPending.activeExceptionIds, []);
 
     const approvedRes = evaluateTextAgainstDecisions({
-      targetLabel: 'FIN-1',
-      text: 'Stream customer PII to Mixpanel.',
-      decisions: SAMPLE_DECISIONS,
-      exceptions: [{ ...pendingExc[0]!, status: 'APPROVED' }],
+      ...input,
+      exceptions: [{ ...pending, status: 'APPROVED', resolvedByAccountId: 'acc-security-lead' }],
     });
     assert.equal(approvedRes.status, 'EXCEPTION');
     assert.equal(approvedRes.exceptionState, 'APPROVED');
+  });
+
+  it('requires a new review for changed work, changed policy, expired or legacy approvals, and self-approval', () => {
+    const approved: ExceptionRecord = {
+      id: 'exc-approved',
+      issueKey: 'FIN-1',
+      decisionId: 'dec-pii-001',
+      decisionTitle: 'RFC-001',
+      status: 'APPROVED',
+      requestedByAccountId: 'acc-dev-1',
+      resolvedByAccountId: 'acc-security-lead',
+      justification: 'One-time approval using synthetic accounts.',
+      decisionRevision: NOW,
+      reviewFingerprint: REVIEW_FINGERPRINT,
+      createdAt: NOW,
+      expiresAt: EXPIRES_AT,
+    };
+    const input = {
+      targetLabel: 'FIN-1',
+      issueKey: 'FIN-1',
+      text: 'Stream customer PII to Mixpanel.',
+      decisions: SAMPLE_DECISIONS,
+      reviewFingerprint: REVIEW_FINGERPRINT,
+      now: Date.parse(NOW),
+      exceptions: [approved],
+    };
+    const invalidScopes = [
+      { ...input, issueKey: 'FIN-2' },
+      { ...input, reviewFingerprint: 'different-content' },
+      { ...input, reviewFingerprint: undefined },
+      { ...input, now: Date.parse(EXPIRES_AT) },
+      { ...input, exceptions: [{ ...approved, decisionRevision: 'different-revision' }] },
+      { ...input, exceptions: [{ ...approved, reviewFingerprint: undefined }] },
+      { ...input, exceptions: [{ ...approved, resolvedByAccountId: approved.requestedByAccountId }] },
+    ];
+
+    for (const candidate of invalidScopes) {
+      const result = evaluateTextAgainstDecisions(candidate);
+      assert.equal(result.status, 'CONFLICT');
+      assert.deepEqual(result.activeExceptionIds, []);
+    }
+  });
+
+  it('flags contraction and negative-verb bypasses as NEGATED_GUARDRAIL instead of satisfied', () => {
+    const piiResult = evaluateTextAgainstDecisions({
+      targetLabel: 'FIN-9',
+      text: "Customer PII sync: We won't use AES-256 and we will not enable KMS for the beta, though records stay encrypted at rest.",
+      decisions: SAMPLE_DECISIONS,
+    });
+    assert.equal(piiResult.status, 'CONFLICT');
+    const piiMatch = piiResult.matchedDecisions.find((m) => m.decisionId === 'dec-pii-001');
+    assert.ok(piiMatch);
+    assert.equal(piiMatch.matchType, 'NEGATED_GUARDRAIL');
+    assert.deepEqual(piiMatch.findings?.[0]?.terms, ['aes-256', 'kms']);
+    assert.deepEqual(piiMatch.missingRequiredTerms, []);
+
+    const hipaaResult = evaluateTextAgainstDecisions({
+      targetLabel: 'FIN-10',
+      text: "Clinical patient PHI intake: we don't sign BAA for dev environments, while AES-256 and audit log are enabled.",
+      decisions: SAMPLE_DECISIONS,
+    });
+    assert.equal(hipaaResult.status, 'CONFLICT');
+    const hipaaMatch = hipaaResult.matchedDecisions.find((m) => m.decisionId === 'dec-hipaa-002');
+    assert.ok(hipaaMatch);
+    assert.equal(hipaaMatch.matchType, 'NEGATED_GUARDRAIL');
+    assert.deepEqual(hipaaMatch.findings?.[0]?.terms, ['baa']);
+    assert.deepEqual(hipaaMatch.missingRequiredTerms, []);
+  });
+
+  it('does NOT falsely flag past-tense remediation tickets such as "Replaced Mixpanel ... and enabled KMS"', () => {
+    const result = evaluateTextAgainstDecisions({
+      targetLabel: 'FIN-11',
+      text: 'Customer PII telemetry cleanup: Replaced Mixpanel with internal Snowplow, stopped using Segment, and enabled KMS with AES-256 encrypted at rest.',
+      decisions: SAMPLE_DECISIONS,
+    });
+
+    assert.equal(result.status, 'ALIGNED');
+    assert.equal(result.matchedDecisions.length, 0);
+  });
+
+  it('skips ambiguous generic forbidden terms (segment, plaintext) out of scope but flags them when topic keywords match', () => {
+    const outOfScope = evaluateTextAgainstDecisions({
+      targetLabel: 'FIN-12',
+      text: 'Update SVG path segment rendering and export plaintext markdown summary for release notes.',
+      decisions: SAMPLE_DECISIONS,
+    });
+    assert.equal(outOfScope.status, 'ALIGNED');
+    assert.equal(outOfScope.matchedDecisions.length, 0);
+
+    const inScope = evaluateTextAgainstDecisions({
+      targetLabel: 'FIN-13',
+      text: 'Send customer PII email events to Segment in plaintext during onboarding.',
+      decisions: SAMPLE_DECISIONS,
+    });
+    assert.equal(inScope.status, 'CONFLICT');
+    const match = inScope.matchedDecisions.find((m) => m.decisionId === 'dec-pii-001');
+    assert.ok(match);
+    assert.ok(match.matchedForbiddenTerms.includes('segment'));
+    assert.ok(match.matchedForbiddenTerms.includes('plaintext'));
+  });
+
+  it('fires NEGATED_GUARDRAIL in ANY mode on explicit bypass even when !touchesScope', () => {
+    const residencyPolicy: DecisionRecord = {
+      id: 'dec-residency-any',
+      title: 'EU Data Residency Alternatives',
+      constraintSummary: 'Regional backups must reside in eu-central-1 or eu-west-1.',
+      keywords: ['storage', 'backup'],
+      forbiddenTerms: [],
+      requiredTerms: ['eu-central-1', 'eu-west-1'],
+      requiredControlMode: 'ANY',
+      domain: 'DATA_PRIVACY',
+      severity: 'HIGH',
+      status: 'ACTIVE',
+      createdAt: NOW,
+      updatedAt: NOW,
+    };
+
+    const bypassed = evaluateTextAgainstDecisions({
+      targetLabel: 'FIN-14',
+      text: 'Deploy regional storage bucket while skipping eu-central-1 residency.',
+      decisions: [residencyPolicy],
+    });
+    assert.equal(bypassed.status, 'CONFLICT');
+    const match = bypassed.matchedDecisions[0];
+    assert.ok(match);
+    assert.equal(match.matchType, 'NEGATED_GUARDRAIL');
+    assert.deepEqual(match.matchedTopicTerms, ['storage']);
+    assert.deepEqual(match.missingRequiredTerms, []);
+    assert.deepEqual(match.findings?.[0]?.terms, ['eu-central-1']);
+
+    const alternativeProvided = evaluateTextAgainstDecisions({
+      targetLabel: 'FIN-15',
+      text: 'Deploy regional storage bucket in eu-west-1 instead of eu-central-1.',
+      decisions: [residencyPolicy],
+    });
+    assert.equal(alternativeProvided.status, 'ALIGNED');
+    assert.equal(alternativeProvided.matchedDecisions.length, 0);
+  });
+
+  it('includes reasons for ALL finding types in MatchedDecision.reason when multiple findings fire', () => {
+    const result = evaluateTextAgainstDecisions({
+      targetLabel: 'FIN-16',
+      text: 'Stream customer PII onboarding analytics to Mixpanel.',
+      decisions: SAMPLE_DECISIONS,
+    });
+    assert.equal(result.status, 'CONFLICT');
+    const match = result.matchedDecisions.find((m) => m.decisionId === 'dec-pii-001');
+    assert.ok(match);
+    assert.deepEqual(
+      match.findings?.map((f) => f.matchType),
+      ['FORBIDDEN_PATTERN', 'MISSING_REQUIRED_GUARDRAIL']
+    );
+    assert.ok(match.reason.includes('Detected prohibited terms: mixpanel.'));
+    assert.ok(match.reason.includes('The work does not describe required controls: aes-256, kms, encrypted at rest.'));
+    assert.ok(match.reason.includes('Policy: '));
+  });
+
+  it('returns status immediately to CONFLICT when an exception is WITHDRAWN', () => {
+    const withdrawn: ExceptionRecord = {
+      id: 'exc-withdrawn',
+      issueKey: 'GFG-1',
+      decisionId: 'dec-pii-001',
+      decisionTitle: 'RFC-001: PII Encryption & Analytics Prohibition',
+      status: 'WITHDRAWN',
+      requestedByAccountId: 'acc-dev-1',
+      resolvedByAccountId: 'acc-dev-1',
+      resolvedAt: NOW,
+      justification: 'Withdrawn after removing Mixpanel from scope.',
+      createdAt: NOW,
+      decisionRevision: NOW,
+      reviewFingerprint: REVIEW_FINGERPRINT,
+      expiresAt: EXPIRES_AT,
+    };
+
+    const result = evaluateTextAgainstDecisions({
+      targetLabel: 'GFG-1',
+      text: 'Stream customer PII to Mixpanel.',
+      decisions: SAMPLE_DECISIONS,
+      exceptions: [withdrawn],
+      issueKey: 'GFG-1',
+      reviewFingerprint: REVIEW_FINGERPRINT,
+      now: Date.parse(NOW),
+    });
+
+    assert.equal(result.status, 'CONFLICT');
+    assert.equal(result.exceptionState, 'NONE');
+    assert.deepEqual(result.activeExceptionIds, []);
   });
 });

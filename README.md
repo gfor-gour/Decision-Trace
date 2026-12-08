@@ -1,177 +1,111 @@
-# DecisionTrace — Architectural & Compliance Decision Drift Engine
+# DecisionTrace
 
-**DecisionTrace** is a 100% native **Atlassian Forge** governance platform built for regulated industries (**FinTech**, **HealthTech**, and **Critical Infrastructure**). It turns static Confluence Architecture Decision Records (ADRs / RFCs) into living, real-time compliance guardrails across **Jira**, **Rovo Chat**, **Atlassian Teamwork Graph**, and external AI coding agents (**Claude Code**, **Cursor**, **VS Code**) via **Atlassian MCP (`rovo:mcp`)**.
+**DecisionTrace** is an Atlassian Forge architectural and compliance drift engine built for **Codegeist 2026 · Apps for Specialized Industries** (FinTech, HealthTech, and regulated SaaS teams). It converts approved Confluence RFC pages into deterministic guardrails, checks Jira issues and pre-PR specifications against active policies, routes escalation through **2-hop Atlassian Teamwork Graph accountability**, and exposes **Zero-Trust Read-Only Atlassian MCP tools** to external AI coding clients.
 
-Built for **Codegeist 2026** targeting:
-- **Main Category:** Apps for Specialized Industries
-- **Stackable Bonus Categories:** Best Agents (`rovo:agent`), Best App with Atlassian MCP (`rovo:mcp`), and Best Apps with Teamwork Graph Integration (`requestTeamworkGraph`)
-
----
-
-## Why DecisionTrace?
-
-In regulated enterprises (HIPAA, PCI-DSS, SOC 2, GDPR), senior architects write binding compliance RFCs in Confluence (e.g., *"No raw PII in third-party analytics"*, *"Patient PHI must use AES-256 + signed BAA"*, *"Cardholder PAN must use Stripe Vault tokenization"*). Weeks later, engineers or AI coding assistants draft Jira tickets and pull requests that silently drift from those decisions—turning compliance into an expensive post-incident audit exercise.
-
-**DecisionTrace closes the loop automatically:**
-1. **Extract once from Confluence RFCs** (or define rules directly) into versioned `DecisionRecord` guardrails stored in Forge KVS (`@forge/kvs`).
-2. **Detect drift automatically** on Jira issue creation/update (`avi:jira:created:issue`, `avi:jira:updated:issue`) and on-demand in Jira UI Kit panels, Rovo Chat, or IDE coding agents before a PR is opened.
-3. **Attribute ownership via Teamwork Graph** (`api.asUser().requestTeamworkGraph(...)`) using Atlassian's curated GraphQL queries to surface policy owners, related RFC pages, and user teams—boosting confidence and routing exceptions to the right reviewer.
-4. **Enforce auditable exception workflows** with `PENDING` -> `APPROVED`/`REJECTED` governance states, Jira audit comments, and reverse-chronological immutable audit logs.
-5. **Run at \$0 LLM inference cost** using a deterministic, explainable 3-tier conflict engine inside Forge (zero external servers, zero third-party databases, zero data exfiltration).
+- **100% Runs on Atlassian Forge:** Backend, conditional KVS storage, Jira UI Kit, Rovo Agent, and MCP server all run natively on Forge (`nodejs22.x`).
+- **Deterministic & Auditable:** All drift evaluation runs in strict TypeScript with exact quoted evidence and **zero Forge LLM calls**.
 
 ---
 
-## Architecture
+## Architecture Overview
 
 ```mermaid
 flowchart LR
-  subgraph Surfaces["User & Agent Surfaces"]
-    JP["Jira Issue Panel\n(UI Kit)"]
-    PP["Jira Project Page\n(5-Tab Registry + Pre-PR Simulator)"]
-    RC["Rovo Chat\n(DecisionTrace Guardian)"]
-    IDE["Claude Code / Cursor\n(External MCP Client)"]
-  end
+    Conf["Confluence RFC Policies<br/>(REST v2 + Version Pinning)"] --> Parser["Deterministic RFC Parser<br/>(src/services/rfcParser.ts)"]
+    Parser --> Workflow["Policy Workflow & Auth<br/>(Jira Admin + Preview)"]
+    Workflow --> KVS[("Forge KVS Atomic Storage<br/>governance-state CAS + Audit Trail")]
 
-  subgraph Forge["Atlassian Forge App (nodejs22.x — 100% Hosted on Atlassian)"]
-    TR["Jira Triggers\n(created / updated)"]
-    RS["Forge Resolvers\n(issuePanel / projectPage)"]
-    AC["4 Shared Actions\n(register, check, exception, list)"]
-    OR["Scan Orchestrator +\nDeterministic 3-Tier Engine +\nRFC / ADF Parser"]
-    KV[("@forge/kvs\nDecisions, Scans,\nExceptions, Audit Log")]
-  end
+    Jira["Jira Issue Panel & Triggers<br/>(created / updated)"] --> Orch["Scan Orchestrator<br/>(User vs. App Isolation)"]
+    Rovo["Rovo Agent<br/>(DecisionTrace Guardian)"] --> Orch
+    MCP["Zero-Trust Read-Only MCP<br/>(check-decision-conflicts,<br/>list-active-decisions)"] --> Orch
 
-  subgraph Platform["Atlassian Cloud APIs"]
-    JAPI["Jira REST API v3"]
-    CAPI["Confluence REST API v2"]
-    TWG["Teamwork Graph\n(Curated GraphQL API)"]
-  end
-
-  JP --> RS
-  PP --> RS
-  RC --> AC
-  IDE -->|"rovo:mcp\nhttps://mcp.atlassian.com/forge/<APP_UUID>"| AC
-  TR --> OR
-  RS --> OR
-  AC --> OR
-  OR --> KV
-  OR --> JAPI
-  OR --> CAPI
-  OR -->|"asUser().requestTeamworkGraph()"| TWG
+    KVS --> Engine["3-Tier Deterministic Rule Engine<br/>(Forbidden / Negated / Missing)"]
+    Orch --> Engine
+    Engine --> TWG["2-Hop Teamwork Graph<br/>Page Owners + Contributors<br/>→ Owning Atlassian Teams"]
+    TWG --> UI["Jira UI Kit<br/>(Issue Panel + 5-Tab Registry)"]
 ```
 
-### 3-Tier Deterministic Conflict Engine (`src/services/decisionEngine.ts`)
-Every Jira issue or pre-PR feature spec is evaluated deterministically against all `ACTIVE` decisions:
-- **Tier 1 — `FORBIDDEN_PATTERN` (Critical Drift):** Matches explicit disallowed vendors, storage patterns, or insecure mechanisms (e.g., `mixpanel`, `datadog`, `plaintext`, `md5`) using word-boundary matching—while recognizing remediation intent (e.g., *"Remove Mixpanel SDK and migrate to internal Snowplow"* is **not** falsely flagged).
-- **Tier 2 — `NEGATED_GUARDRAIL` (Direct Bypass):** Detects both pre-negation (*"skip AES-256"*, *"without BAA"*) and post-negation (*"AES-256 disabled"*, *"BAA not signed"*) of mandatory controls, while avoiding false positives on benign phrasing (*"no issues with AES-256"*).
-- **Tier 3 — `MISSING_REQUIRED_GUARDRAIL` (Coverage Gap):** Flags regulated-scope work (matched via topic keywords) that mentions zero required guardrails from the governing RFC.
-- **Exception State Machine:** Distinguishes `CONFLICT`, `EXCEPTION PENDING`, `EXCEPTION APPROVED`, and `ALIGNED` (`recomputeScanStatus`). Rejected exceptions immediately revert the issue to `CONFLICT`.
+### Core Layers
+
+| Layer | File(s) | Responsibility |
+| --- | --- | --- |
+| **Forge Manifest** | [manifest.yml](manifest.yml) | Jira issue panel (`decision-trace-panel`), project page (`decision-registry-page`), issue triggers, Rovo Agent (`decision-trace-agent`), read-only `rovo:mcp`, Jira-first compatibility, and 9 minimal scopes. |
+| **RFC & ADF Parser** | [src/services/rfcParser.ts](src/services/rfcParser.ts) | Parses Confluence XHTML storage format and Jira ADF into structured rules; filters placeholders (`None`, `N/A`), deduplicates freeform synonyms, and infers `ANY` vs. `ALL` required control mode. |
+| **Rule Engine** | [src/services/decisionEngine.ts](src/services/decisionEngine.ts) | 3-tier conflict detection (`FORBIDDEN_PATTERN`, `NEGATED_GUARDRAIL`, `MISSING_REQUIRED_GUARDRAIL`) with remediation-verb awareness, contraction/negation bypass detection, ambiguous-term scoping, and revision-pinned exception coverage. |
+| **2-Hop Teamwork Graph** | [src/services/teamworkGraphService.ts](src/services/teamworkGraphService.ts) | Named `api.asUser().requestTeamworkGraph(...)` queries traversing **Hop 1** (`confluencePageOwners` + `confluencePageContributors`) → **Hop 2** (`atlassianUserInTeams`), strictly isolated per Confluence page and resilient to partial Preview errors. |
+| **Scan Orchestrator** | [src/services/scanOrchestrator.ts](src/services/scanOrchestrator.ts) | Separates app-authorized background trigger snapshots from user-authorized live checks; keeps live personal Teamwork Graph data out of shared KVS snapshots. |
+| **Governance Authorization** | [src/services/governanceAuthorization.ts](src/services/governanceAuthorization.ts) | Enforces Jira identity, project visibility, Confluence page visibility, Jira administrator policy management, reviewer authorization, and requester-only withdrawal. |
+| **Atomic Forge KVS** | [src/storage/decisionStore.ts](src/storage/decisionStore.ts) | Conditional `kvs.transact()` writes over the `governance-state` custom entity for policy indexes, trigger snapshots, 14-day exception scopes, and dual-indexed reverse-chronological audit logs, plus `kvs.batchGet` scan hydration. |
+| **Jira Native UI Kit** | [src/frontend/](src/frontend/) | Issue panel (`issuePanel.tsx`) and 5-tab project control center (`projectPage.tsx`: **Policies**, **Confluence import**, **Issue checks**, **Exceptions and audit**, **Pre-PR check**). |
 
 ---
 
-## Forge Modules & Minimal Scopes (`manifest.yml`)
+## Key Capabilities
 
-| Module Type | Key | Purpose |
-|---|---|---|
-| `jira:issuePanel` | `decision-trace-panel` | Inline compliance status (`ALIGNED`, `CONFLICT`, `EXCEPTION PENDING/APPROVED`), matched RFC links, Teamwork Graph tags, policy owner `<User>` chips, and 1-click Exception Request form |
-| `jira:projectPage` | `decision-registry-page` | 5-tab Governance Control Center: **Registry**, **Confluence Import**, **Issue Drift Monitor**, **Exceptions & Audit Log**, and **Pre-PR Drift Simulator & MCP** + Teamwork Graph Insights card |
-| `trigger` | `issue-drift-trigger` | Auto-scans created & updated Jira issues (`filter.ignoreSelf: true`) using `asApp()` |
-| `rovo:agent` | `decision-trace-agent` | **DecisionTrace Guardian** Rovo Agent with grounded system prompt & 4 conversation starters |
-| `rovo:mcp` | `decision-trace-mcp` | Exposes the 4 governance actions directly to external MCP clients (Claude Code, Cursor, VS Code) |
-| `action` (shared) | `register-decision`, `check-decision-conflicts`, `request-decision-exception`, `list-active-decisions` | Single source of truth powering both Rovo Chat and Atlassian MCP |
+### 1. Deterministic 3-Tier Drift Detection
+- **Forbidden Patterns (`FORBIDDEN_PATTERN`):** Flags prohibited vendors or unsafe storage patterns (e.g. `external event collector`, `mixpanel`, `raw pan`, `public bucket`) while suppressing false positives on remediation tickets (*"Replaced Mixpanel with internal Snowplow"*) and out-of-scope ambiguous words (*"SVG path segment"*).
+- **Explicit Guardrail Bypasses (`NEGATED_GUARDRAIL`):** Catches pre-negation, contractions, and post-negation bypasses (*"without AES-256"*, *"we won't use KMS"*, *"don't sign BAA"*, *"AES-256 disabled"*) while ignoring benign phrasing (*"no issues with AES-256"*).
+- **Missing Required Controls (`MISSING_REQUIRED_GUARDRAIL`):** Supports both `ALL` (every control required by default) and `ANY` (`Required Control Mode: ANY` or freeform `"or"` alternatives like `eu-central-1 or eu-west-1`).
 
-**Least-Privilege Scopes (10 total):**
-`storage:app`, `read:jira-work`, `write:jira-work`, `read:jira-user`, `read:page:confluence`, `read:space:confluence`, `read:graph:user:atlassian`, `read:graph:team:atlassian`, `read:graph:issue:jira`, `read:graph:page:confluence`.
+| Verdict | Meaning |
+| --- | --- |
+| **Needs review** | At least one finding needs remediation or a governed exception. |
+| **Exception pending** | A revision-pinned exception request is awaiting independent review. |
+| **Exception approved** | All current findings are covered by a non-expired, independently approved exception for the exact issue content and policy revision. |
+| **No drift found** | No configured drift signals were detected across active policies visible to the caller. |
+| **No policies configured** | No active visible policies exist yet. |
+| **Check unavailable** | A required Jira or Confluence read did not complete reliably. |
 
----
+### 2. 2-Hop Teamwork Graph Accountability
+For every Confluence RFC cited in a finding or active in the registry, DecisionTrace resolves live accountability as the signed-in user:
+1. **Hop 1 — Policy Contacts:** `confluencePageOwners` (`decisionTrace_pageOwners`) and `confluencePageContributors` (`decisionTrace_pageContributors`).
+2. **Hop 2 — Owning Escalation Teams:** `atlassianUserInTeams` (`decisionTrace_userTeams`) maps those owners and contributors to their owning **Atlassian Teams**.
 
-## Project Structure
+Ownership, contributors, and team badges stay strictly scoped to the exact Confluence page referenced by each finding and are never written into shared cross-user storage.
 
-```text
-DecisionTrace/
-├── manifest.yml                          # Forge modules, Rovo Agent, Rovo MCP, triggers & scopes
-├── package.json                          # Exact-pinned official Forge & TypeScript dependencies
-├── tsconfig.json                         # Strict TypeScript (zero `any`, strictNullChecks)
-├── docs/
-│   ├── 01_HACKATHON_REQUIREMENTS.md      # Codegeist 2026 rules & prize alignment
-│   ├── 02_DECISIONTRACE_PLAN.md          # Engineering plan & architecture decisions
-│   ├── BUILD_LOG.md                      # Chronological build log, security audits & setup checklist
-│   └── JUDGE_SETUP_GUIDE.md              # Judge evaluation guide, MCP setup & 4-min demo script
-├── scripts/
-│   └── seedDemoData.ts                   # Idempotent FinTech/HealthTech RFC + Jira ticket seeder
-├── src/
-│   ├── types/                            # Domain models (decision, scan, audit, graph, actions)
-│   ├── storage/
-│   │   └── decisionStore.ts              # @forge/kvs CRUD, validation, cursor pagination, cache versioning
-│   ├── services/
-│   │   ├── rfcParser.ts                  # Confluence XHTML & Jira ADF deterministic parser
-│   │   ├── decisionEngine.ts             # 3-tier conflict engine & exception state machine
-│   │   ├── teamworkGraphService.ts       # Curated Teamwork Graph GraphQL queries + REST fallback
-│   │   ├── jiraService.ts                # Validated Jira REST v3 client
-│   │   ├── confluenceService.ts          # Validated Confluence REST v2 client
-│   │   └── scanOrchestrator.ts           # Single-issue + bounded-concurrency project batch scans
-│   ├── triggers/
-│   │   └── issueDriftTrigger.ts          # Jira created/updated auto-evaluator
-│   ├── actions/                          # 4 shared Rovo Agent + Rovo MCP handlers
-│   ├── resolvers/                        # UI Kit resolvers (issuePanel & projectPage)
-│   └── frontend/                         # Native Forge UI Kit (@forge/react) views
-└── tests/
-    ├── decisionEngine.test.ts            # 12 unit tests (3 tiers, negation, remediation, TWG, exceptions)
-    ├── rfcParser.test.ts                 # 5 unit tests (XHTML, ADF, entity decoding, inference)
-    └── e2eScenario.test.ts               # 3 full FinTech/HealthTech end-to-end scenario tests
-```
+### 3. Revision-Pinned 14-Day Exceptions & Separation of Duties
+- Every exception is pinned to the **exact Jira issue content fingerprint** and **exact active policy revision** and expires automatically after **14 days**.
+- **Separation of Duties:** Requesters cannot approve or reject their own requests—an independent reviewer (policy reviewer or Jira administrator) must resolve them.
+- **Requester Withdrawal:** Requesters can cancel a `PENDING` exception at any time via **Withdraw request**, atomically transitioning the scope to `WITHDRAWN`, appending an `EXCEPTION_WITHDRAWN` audit record, and restoring the issue to **Needs review**.
+- Editing the Jira issue or activating a newer Confluence RFC version invalidates stale exceptions automatically.
+
+### 4. Zero-Trust Read-Only Atlassian MCP (`rovo:mcp`)
+External AI coding clients (Claude Code, Cursor, etc.) connect via Atlassian's Forge MCP gateway (`https://mcp.atlassian.com/forge/<APP_UUID>`) and receive **read-only advisory access only**:
+- `check-decision-conflicts` — Evaluates a Jira issue, raw `specText` / git diff, or both against policies visible to the authenticated user.
+- `list-active-decisions` — Lists active organizational guardrails visible to the caller, filterable by domain(s) and severity(ies).
+
+Mutating actions (`register-decision`, `request-decision-exception`) remain restricted to the in-product **DecisionTrace Guardian** Rovo Agent and authorized Jira UI flows.
 
 ---
 
-## Quick Start (Local Verification & Deployment)
+## Minimal Permissions (9 Scopes)
 
-### Prerequisites
-- Node.js `>= 22.18.0`
-- Atlassian Forge CLI (`npm install -g @forge/cli@14.2.0` on Node 22.18.x, or `@forge/cli@latest` on Node `>= 22.23.4`)
-- An Atlassian Cloud Developer Site with Jira & Confluence enabled
+Declared in [manifest.yml](manifest.yml):
 
-### 1. Install Dependencies Safely
-```bash
-npm install --ignore-scripts
-```
+| Scope | Purpose |
+| --- | --- |
+| `storage:app` | Atomic Forge KVS persistence (`governance-state`, policies, snapshots, exceptions, audit trail). |
+| `read:jira-work` | Read Jira issue content, project metadata, and caller permissions (`BROWSE_PROJECTS`, `ADMINISTER`). |
+| `write:jira-work` | Post governance exception & acknowledgement audit comments on Jira issues. |
+| `read:jira-user` | Resolve the current Jira user identity for audit attribution and Separation of Duties. |
+| `read:page:confluence` | Fetch published Confluence RFC pages, versions, and verify caller page visibility. |
+| `read:space:confluence` | Resolve optional Confluence space keys when browsing RFC pages to import. |
+| `read:graph:user:atlassian` | Resolve Atlassian user identity nodes in Teamwork Graph queries. |
+| `read:graph:page:confluence` | Query `confluencePageOwners` and `confluencePageContributors` (Hop 1). |
+| `read:graph:team:atlassian` | Query `atlassianUserInTeams` to resolve owning governance teams (Hop 2). |
 
-### 2. Run Typecheck & Unit/E2E Tests
-Uses Node 22's built-in `node:test` runner (zero third-party test frameworks):
-```bash
+---
+
+## Develop & Verify
+
+Requires **Node.js `>= 22.18.0`** (LTS) and the **Forge CLI**.
+
+```sh
+npm ci --ignore-scripts
 npm run typecheck
 npm test
+npm run lint
 ```
 
-### 3. Register, Deploy & Install on Your Atlassian Site
-```bash
-forge login
-forge register "DecisionTrace"
-forge deploy -e development
-forge install -s <YOUR_SITE>.atlassian.net -p jira --confirm-scopes --non-interactive
-forge install -s <YOUR_SITE>.atlassian.net -p confluence --confirm-scopes --non-interactive
-```
-
-### 4. Seed Sample FinTech & HealthTech RFCs + Jira Tickets (Optional)
-Create a local `.env.local` (gitignored) with:
-```dotenv
-ATLASSIAN_SITE_URL=https://<YOUR_SITE>.atlassian.net
-ATLASSIAN_EMAIL=<YOUR_ATLASSIAN_EMAIL>
-ATLASSIAN_API_TOKEN=<YOUR_API_TOKEN>
-TEST_JIRA_PROJECT_KEY=<YOUR_PROJECT_KEY>
-TEST_CONFLUENCE_SPACE_KEY=<YOUR_SPACE_KEY>
-```
-Then run:
-```bash
-npm run seed
-```
-This creates 3 Confluence Decision RFCs (PII Analytics, HIPAA PHI, PCI-DSS Tokenization) and 3 Jira issues (2 intentionally conflicting, 1 cleanly aligned).
-
-### 5. Connect External MCP Clients (Claude Code / Cursor)
-See [`docs/JUDGE_SETUP_GUIDE.md`](./docs/JUDGE_SETUP_GUIDE.md) for the 2-step Atlassian Admin toggle and MCP client configuration pointing to `https://mcp.atlassian.com/forge/<APP_UUID>`.
-
----
-
-## Security & Privacy Guarantees
-- **100% Runs on Atlassian:** Zero external servers, zero egress endpoints, zero third-party LLM calls (`$0` AI cost).
-- **Exact-Pinned Dependencies:** Every package in `package.json` is exact-pinned and publisher-verified.
-- **Strict Input Validation:** KVS key injection protection, `https://`-only URL validation, payload size bounds, and sanitized action error responses.
-- **Zero Secrets in Source:** All credentials live strictly in gitignored `.env.local`; Forge runtime uses scoped Atlassian OAuth tokens (`asUser()` / `asApp()`).
+- **Site placeholders:** Keep personal site credentials exclusively in gitignored `.env.local` (`https://<YOUR_SITE>.atlassian.net`); never commit tokens, emails, or account IDs.
+- **Deployment:** Jira is the required primary app and Confluence is the optional companion app on the same site. See [docs/JUDGE_SETUP_GUIDE.md](docs/JUDGE_SETUP_GUIDE.md) for installation, demo scripts, Rovo prompts, and MCP configuration, and [docs/BUILD_LOG.md](docs/BUILD_LOG.md) for the full engineering and audit log.

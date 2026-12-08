@@ -7,6 +7,7 @@ export type AuditEventType =
   | 'EXCEPTION_REQUESTED'
   | 'EXCEPTION_APPROVED'
   | 'EXCEPTION_REJECTED'
+  | 'EXCEPTION_WITHDRAWN'
   | 'DECISION_ENFORCED';
 
 export interface AuditEvent {

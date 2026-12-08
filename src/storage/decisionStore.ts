@@ -1,11 +1,12 @@
-import { randomUUID } from 'node:crypto';
-import { kvs, WhereConditions } from '@forge/kvs';
+import { createHash, randomUUID } from 'node:crypto';
+import { Filter, FilterConditions, kvs, WhereConditions } from '@forge/kvs';
 import type {
   AuditEvent,
   CreateDecisionInput,
   DecisionRecord,
   ExceptionRecord,
   ExceptionStatus,
+  MatchedDecision,
   ScanResult,
 } from '../types';
 
@@ -15,8 +16,23 @@ const EXCEPTION_PREFIX = 'exception:';
 const AUDIT_PREFIX = 'audit:';
 const ISSUE_AUDIT_PREFIX = 'audit-issue:';
 const REGISTRY_VERSION_KEY = 'meta:registryVersion';
+const REGISTRY_STATE_KEY = 'registry';
 const MAX_EPOCH_MS = 9_999_999_999_999;
 const KVS_PAGE_SIZE = 20;
+const KVS_BATCH_GET_LIMIT = 25;
+const MAX_ACTIVE_POLICIES = 500;
+const GOVERNANCE_STATE_ENTITY = 'governance-state';
+const EXCEPTION_VALIDITY_MS = 14 * 24 * 60 * 60 * 1000;
+
+type AuditInput = Omit<AuditEvent, 'id' | 'timestamp'>;
+type PolicyAuditInput = Omit<AuditInput, 'eventType' | 'decisionId' | 'decisionTitle'>;
+
+interface GovernanceState {
+  token: string;
+  state?: string;
+  expiresAt?: string;
+  activeIds?: string[];
+}
 
 const KVS_KEY_RE = /^(?!\s+$)[a-zA-Z0-9:._\s-#]{1,500}$/;
 export const ISSUE_KEY_RE = /^[A-Z][A-Z0-9_]{1,49}-\d{1,10}$/;
@@ -40,13 +56,12 @@ export function isValidConfluencePageId(value?: string): value is string {
   return typeof value === 'string' && CONFLUENCE_PAGE_ID_RE.test(value.trim());
 }
 
-export function sanitizeBoundedText(raw: string | undefined, maxLen: number): string {
-  if (!raw) return '';
-  return raw.trim().slice(0, maxLen);
+export function sanitizeBoundedText(raw: unknown, maxLen: number): string {
+  return typeof raw === 'string' ? raw.trim().slice(0, maxLen) : '';
 }
 
-export function validateSafeConfluenceUrl(raw?: string): string | undefined {
-  if (!raw) return undefined;
+export function validateSafeConfluenceUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
   if (trimmed.startsWith('/wiki/')) {
@@ -125,25 +140,64 @@ async function listByPrefix<T>(prefix: string, maxItems = 200): Promise<T[]> {
       }
     }
 
-    if (!page.nextCursor) {
-      break;
-    }
+    if (!page.nextCursor) return collected;
+    if (page.nextCursor === cursor) throw new Error('Forge Storage did not advance its query cursor.');
     cursor = page.nextCursor;
   }
 
+  if (collected.length < maxItems && cursor) throw new Error('Forge Storage did not complete its query.');
   return collected;
 }
 
 export async function getRegistryVersion(): Promise<string> {
-  const val = await kvs.get<string>(REGISTRY_VERSION_KEY);
-  return val ?? '1970-01-01T00:00:00.000Z';
+  const registry = await kvs.entity<GovernanceState>(GOVERNANCE_STATE_ENTITY).get(REGISTRY_STATE_KEY);
+  return registry?.token ?? await getLegacyRegistryVersion();
 }
 
-async function bumpRegistryVersion(isoTimestamp: string): Promise<void> {
-  await kvs.set(REGISTRY_VERSION_KEY, isoTimestamp);
+async function getLegacyRegistryVersion(): Promise<string> {
+  return (await kvs.get<string>(REGISTRY_VERSION_KEY)) ?? '1970-01-01T00:00:00.000Z';
 }
 
-export async function createDecision(input: CreateDecisionInput): Promise<DecisionRecord> {
+async function readActiveRegistry(): Promise<{
+  state: GovernanceState | undefined;
+  ids: string[];
+  activeRecords?: DecisionRecord[];
+}> {
+  const state = await kvs.entity<GovernanceState>(GOVERNANCE_STATE_ENTITY).get(REGISTRY_STATE_KEY);
+  if (state?.activeIds) return { state, ids: state.activeIds };
+
+  // The first registry mutation adopts policies written before the active index existed.
+  const previous = await listByPrefix<DecisionRecord>(DECISION_PREFIX, MAX_ACTIVE_POLICIES + 1);
+  if (previous.length > MAX_ACTIVE_POLICIES) throw new Error('The previous policy registry exceeds the migration limit.');
+  const exactRecords = await loadDecisions(previous.map((decision) => decision.id));
+  const activeRecords = exactRecords.filter((decision) => decision.status === 'ACTIVE');
+  return { state, ids: activeRecords.map((decision) => decision.id), activeRecords };
+}
+
+function updateRegistryVersion(
+  transaction: ReturnType<typeof kvs.transact>,
+  token: string,
+  previous: GovernanceState | undefined,
+  activeIds: string[],
+): void {
+  if (activeIds.length > MAX_ACTIVE_POLICIES) throw new Error('Too many active policies in this installation.');
+  transaction.set<GovernanceState>(REGISTRY_STATE_KEY, { token, activeIds }, {
+    entityName: GOVERNANCE_STATE_ENTITY,
+    conditions: sameStateCondition(previous),
+  });
+}
+
+function sameStateCondition(previous: GovernanceState | undefined) {
+  if (!previous) return new Filter<GovernanceState>().and('token', FilterConditions.notExists());
+  return new Filter<GovernanceState>().and('token', FilterConditions.equalTo(previous.token))
+    .and('state', previous.state ? FilterConditions.equalTo(previous.state) : FilterConditions.notExists());
+}
+
+export async function createDecision(
+  input: CreateDecisionInput,
+  audit: PolicyAuditInput,
+  previous?: DecisionRecord,
+): Promise<DecisionRecord> {
   const now = new Date().toISOString();
   const id = generateId('dec');
   const record: DecisionRecord = {
@@ -153,10 +207,11 @@ export async function createDecision(input: CreateDecisionInput): Promise<Decisi
     keywords: normalizeTermList(input.keywords),
     forbiddenTerms: normalizeTermList(input.forbiddenTerms),
     requiredTerms: normalizeTermList(input.requiredTerms),
+    requiredControlMode: input.requiredControlMode ?? 'ALL',
     domain: input.domain,
     severity: input.severity,
     status: 'ACTIVE',
-    ownerAccountId: sanitizeBoundedText(input.ownerAccountId, 128),
+    ownerAccountId: sanitizeBoundedText(input.ownerAccountId, 128) || undefined,
     ownerDisplayName: input.ownerDisplayName
       ? sanitizeBoundedText(input.ownerDisplayName, 128)
       : undefined,
@@ -168,14 +223,63 @@ export async function createDecision(input: CreateDecisionInput): Promise<Decisi
       ? sanitizeBoundedText(input.confluencePageTitle, 200)
       : undefined,
     confluenceUrl: validateSafeConfluenceUrl(input.confluenceUrl),
+    registeredByAccountId: sanitizeBoundedText(input.registeredByAccountId, 128) || audit.actorAccountId,
+    confluencePageVersion: input.confluencePageVersion,
+    replacesDecisionId: previous?.id,
     createdAt: now,
     updatedAt: now,
   };
+  if (record.forbiddenTerms.length === 0 && record.requiredTerms.length === 0) {
+    throw new Error('An active policy must have at least one normalized control.');
+  }
+  if (record.confluencePageId && (!record.confluencePageVersion ||
+    !Number.isSafeInteger(record.confluencePageVersion) || record.confluencePageVersion < 1)) {
+    throw new Error('A linked policy must have a valid source version.');
+  }
 
-  const key = `${DECISION_PREFIX}${id}`;
-  assertValidKvsKey(key);
-  await kvs.set(key, record);
-  await bumpRegistryVersion(now);
+  const registry = await readActiveRegistry();
+  if (previous && !registry.ids.includes(previous.id)) throw new Error('The refreshed policy is no longer active.');
+  const transaction = kvs.transact().set(`${DECISION_PREFIX}${id}`, record);
+  updateRegistryVersion(transaction, `${now}/${id}`, registry.state, [
+    ...registry.ids.filter((activeId) => activeId !== previous?.id),
+    id,
+  ]);
+
+  if (record.confluencePageId) {
+    const pageKey = `page:${record.confluencePageId}`;
+    const current = await kvs.entity<GovernanceState>(GOVERNANCE_STATE_ENTITY).get(pageKey);
+    const activeId = current?.state === 'ACTIVE' ? current.token : undefined;
+    if ((activeId && activeId !== previous?.id) || (current && previous && activeId !== previous.id)) {
+      throw new Error('The active policy changed while the RFC was being registered.');
+    }
+    transaction.set<GovernanceState>(pageKey, { token: id, state: 'ACTIVE' }, {
+      entityName: GOVERNANCE_STATE_ENTITY,
+      conditions: sameStateCondition(current),
+    });
+  }
+
+  if (previous) {
+    transaction.set(`${DECISION_PREFIX}${previous.id}`, {
+      ...previous,
+      status: 'SUPERSEDED',
+      supersededByDecisionId: id,
+      updatedAt: now,
+    });
+    addAuditToTransaction(transaction, {
+      ...audit,
+      eventType: 'DECISION_SUPERSEDED',
+      decisionId: previous.id,
+      decisionTitle: previous.title,
+      metadata: { replacementId: id },
+    });
+  }
+  addAuditToTransaction(transaction, {
+    ...audit,
+    eventType: 'DECISION_REGISTERED',
+    decisionId: id,
+    decisionTitle: record.title,
+  });
+  await transaction.execute();
   return record;
 }
 
@@ -186,115 +290,192 @@ export async function getDecision(id: string): Promise<DecisionRecord | undefine
   return result ?? undefined;
 }
 
+async function loadDecisions(ids: string[]): Promise<DecisionRecord[]> {
+  const decisions: DecisionRecord[] = [];
+  for (let i = 0; i < ids.length; i += KVS_PAGE_SIZE) {
+    const keys = ids.slice(i, i + KVS_PAGE_SIZE).map((id) => ({ key: `${DECISION_PREFIX}${id}` }));
+    const batch = await kvs.batchGet<DecisionRecord>(keys);
+    if (batch.failedKeys.length || batch.successfulKeys.length !== keys.length) {
+      throw new Error('Forge Storage did not return all policies in the registry.');
+    }
+    decisions.push(...batch.successfulKeys.map((item) => item.value));
+  }
+  return decisions;
+}
+
 export async function listDecisions(includeSuperseded = false): Promise<DecisionRecord[]> {
-  const all = await listByPrefix<DecisionRecord>(DECISION_PREFIX, 500);
-  const filtered = includeSuperseded ? all : all.filter((d) => d.status === 'ACTIVE');
-  return filtered.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const registry = await readActiveRegistry();
+    const active = registry.activeRecords ?? await loadDecisions(registry.ids);
+    const history = includeSuperseded
+      ? (await listByPrefix<DecisionRecord>(DECISION_PREFIX, MAX_ACTIVE_POLICIES))
+        .filter((decision) => decision.status === 'SUPERSEDED')
+      : [];
+    const current = await kvs.entity<GovernanceState>(GOVERNANCE_STATE_ENTITY).get(REGISTRY_STATE_KEY);
+    if (current?.token !== registry.state?.token) continue;
+    if (active.some((decision) => decision.status !== 'ACTIVE')) {
+      throw new Error('The policy registry does not match its active index.');
+    }
+    return [...active, ...history].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+  throw new Error('The policy registry changed repeatedly during the check.');
 }
 
 export async function findDecisionByConfluencePageId(
   confluencePageId: string
 ): Promise<DecisionRecord | undefined> {
   if (!isValidConfluencePageId(confluencePageId)) return undefined;
+  const state = await kvs.entity<GovernanceState>(GOVERNANCE_STATE_ENTITY).get(`page:${confluencePageId.trim()}`);
+  if (state) return state.state === 'ACTIVE' ? getDecision(state.token) : undefined;
   const all = await listDecisions(false);
   return all.find((d) => d.confluencePageId === confluencePageId.trim());
 }
 
-export async function updateDecision(
-  id: string,
-  patch: Partial<
-    Pick<
-      DecisionRecord,
-      | 'title'
-      | 'constraintSummary'
-      | 'keywords'
-      | 'forbiddenTerms'
-      | 'requiredTerms'
-      | 'domain'
-      | 'severity'
-      | 'status'
-      | 'supersededByDecisionId'
-    >
-  >
-): Promise<DecisionRecord | undefined> {
-  const existing = await getDecision(id);
-  if (!existing) return undefined;
-
+export async function supersedeDecision(existing: DecisionRecord, audit: PolicyAuditInput): Promise<DecisionRecord> {
+  if (existing.status === 'SUPERSEDED') return existing;
+  const registry = await readActiveRegistry();
+  if (!registry.ids.includes(existing.id)) throw new Error('The policy is no longer active.');
   const now = new Date().toISOString();
   const updated: DecisionRecord = {
     ...existing,
-    ...patch,
-    title: patch.title !== undefined ? sanitizeBoundedText(patch.title, 200) : existing.title,
-    constraintSummary:
-      patch.constraintSummary !== undefined
-        ? sanitizeBoundedText(patch.constraintSummary, 1000)
-        : existing.constraintSummary,
-    keywords: patch.keywords ? normalizeTermList(patch.keywords) : existing.keywords,
-    forbiddenTerms: patch.forbiddenTerms
-      ? normalizeTermList(patch.forbiddenTerms)
-      : existing.forbiddenTerms,
-    requiredTerms: patch.requiredTerms
-      ? normalizeTermList(patch.requiredTerms)
-      : existing.requiredTerms,
+    status: 'SUPERSEDED',
     updatedAt: now,
   };
-
-  const key = `${DECISION_PREFIX}${existing.id}`;
-  assertValidKvsKey(key);
-  await kvs.set(key, updated);
-  await bumpRegistryVersion(now);
+  const stateKey = existing.confluencePageId ? `page:${existing.confluencePageId}` : `policy:${existing.id}`;
+  const current = await kvs.entity<GovernanceState>(GOVERNANCE_STATE_ENTITY).get(stateKey);
+  if (current && (current.token !== existing.id || current.state !== 'ACTIVE')) {
+    throw new Error('The active policy changed before it could be superseded.');
+  }
+  const transaction = kvs.transact()
+    .set<GovernanceState>(stateKey, { token: existing.id, state: 'SUPERSEDED' }, {
+      entityName: GOVERNANCE_STATE_ENTITY,
+      conditions: sameStateCondition(current),
+    })
+    .set(`${DECISION_PREFIX}${existing.id}`, updated);
+  updateRegistryVersion(transaction, `${now}/${randomUUID()}`, registry.state, registry.ids.filter((id) => id !== existing.id));
+  addAuditToTransaction(transaction, {
+    ...audit,
+    eventType: 'DECISION_SUPERSEDED',
+    decisionId: updated.id,
+    decisionTitle: updated.title,
+  });
+  await transaction.execute();
   return updated;
 }
 
-export async function supersedeDecision(
-  id: string,
-  supersededByDecisionId?: string
-): Promise<DecisionRecord | undefined> {
-  return updateDecision(id, {
-    status: 'SUPERSEDED',
-    supersededByDecisionId,
-  });
-}
-
-export async function deleteDecision(id: string): Promise<boolean> {
-  const existing = await getDecision(id);
-  if (!existing) return false;
-  await kvs.delete(`${DECISION_PREFIX}${existing.id}`);
-  await bumpRegistryVersion(new Date().toISOString());
-  return true;
-}
-
-export async function saveScanResult(scan: ScanResult): Promise<void> {
+export async function saveScanResult(scan: ScanResult, audit?: AuditInput): Promise<boolean> {
   const normalizedKey = scan.issueKey.trim().toUpperCase();
   if (!isValidIssueKey(normalizedKey)) {
     throw new Error(`Invalid Jira issue key: "${scan.issueKey}"`);
   }
+  const registryVersion = scan.registryVersion;
+  if (!registryVersion) return false;
+  const updatedAt = Date.parse(scan.issueUpdatedAt ?? '');
+  if (!Number.isFinite(updatedAt)) return false;
+
   const key = `${SCAN_PREFIX}${normalizedKey}`;
-  assertValidKvsKey(key);
-  await kvs.set(key, { ...scan, issueKey: normalizedKey });
+  const token = new Date(updatedAt).toISOString();
+  const states = kvs.entity<GovernanceState>(GOVERNANCE_STATE_ENTITY);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const [registry, previous] = await Promise.all([states.get(REGISTRY_STATE_KEY), states.get(key)]);
+    if (registryVersion !== (registry?.token ?? await getLegacyRegistryVersion()) ||
+      (previous && (previous.token > token || (previous.token === token && previous.state === registryVersion)))) {
+      return false;
+    }
+
+    const transaction = kvs.transact();
+    if (registry) {
+      transaction.check(REGISTRY_STATE_KEY, {
+        entityName: GOVERNANCE_STATE_ENTITY,
+        conditions: sameStateCondition(registry),
+      });
+    } else {
+      transaction.set<GovernanceState>(
+        REGISTRY_STATE_KEY,
+        { token: registryVersion },
+        {
+          entityName: GOVERNANCE_STATE_ENTITY,
+          conditions: new Filter<GovernanceState>().and('token', FilterConditions.notExists()),
+        },
+      );
+    }
+    transaction
+      .set<GovernanceState>(key, { token, state: registryVersion }, {
+        entityName: GOVERNANCE_STATE_ENTITY,
+        conditions: sameStateCondition(previous),
+      })
+      .set(`result:${normalizedKey}`, { ...scan, issueKey: normalizedKey });
+    if (audit) addAuditToTransaction(transaction, audit);
+    try {
+      await transaction.execute();
+      return true;
+    } catch (error) {
+      const [currentRegistry, current] = await Promise.all([states.get(REGISTRY_STATE_KEY), states.get(key)]);
+      if (currentRegistry?.token !== registry?.token) {
+        if (!registry && currentRegistry?.token === registryVersion) continue;
+        return false;
+      }
+      if (current?.token === previous?.token && current?.state === previous?.state) throw error;
+    }
+  }
+  return false;
 }
 
 export async function getScanResult(issueKey: string): Promise<ScanResult | undefined> {
   const normalizedKey = issueKey.trim().toUpperCase();
   if (!isValidIssueKey(normalizedKey)) return undefined;
-  const result = await kvs.get<ScanResult>(`${SCAN_PREFIX}${normalizedKey}`);
-  return result ?? undefined;
+  return kvs.get<ScanResult>(`result:${normalizedKey}`);
 }
 
-export async function listScanResults(maxItems = 100): Promise<ScanResult[]> {
-  const scans = await listByPrefix<ScanResult>(SCAN_PREFIX, maxItems);
-  return scans.sort((a, b) => b.scannedAt.localeCompare(a.scannedAt));
+export async function listScanResultsForIssues(issueKeys: string[]): Promise<ScanResult[]> {
+  const normalizedKeys = [...new Set(
+    issueKeys
+      .map((key) => key.trim().toUpperCase())
+      .filter((key) => isValidIssueKey(key))
+  )];
+  if (normalizedKeys.length === 0) return [];
+
+  const scans: ScanResult[] = [];
+  for (let i = 0; i < normalizedKeys.length; i += KVS_BATCH_GET_LIMIT) {
+    const chunk = normalizedKeys.slice(i, i + KVS_BATCH_GET_LIMIT);
+    const batch = await kvs.batchGet<ScanResult>(chunk.map((key) => ({ key: `result:${key}` })));
+    for (const item of batch.successfulKeys) {
+      if (item.value) scans.push(item.value);
+    }
+  }
+  return scans;
 }
 
-export async function findActiveExceptionForIssueDecision(
+function exceptionScopeKey(issueKey: string, decisionId: string, decisionRevision: string, reviewFingerprint: string): string {
+  const scope = createHash('sha256')
+    .update(JSON.stringify([issueKey, decisionId, decisionRevision, reviewFingerprint]))
+    .digest('hex');
+  return `exception-scope:${scope}`;
+}
+
+export async function getCurrentExceptions(
   issueKey: string,
-  decisionId: string
-): Promise<ExceptionRecord | undefined> {
-  const existing = await listExceptionsForIssue(issueKey);
-  return existing.find(
-    (e) =>
-      e.decisionId === decisionId && (e.status === 'PENDING' || e.status === 'APPROVED')
-  );
+  reviewFingerprint: string | undefined,
+  findings: MatchedDecision[],
+): Promise<ExceptionRecord[]> {
+  if (!reviewFingerprint || findings.length === 0) return [];
+  const states = kvs.entity<GovernanceState>(GOVERNANCE_STATE_ENTITY);
+  const records: ExceptionRecord[] = [];
+  const now = new Date().toISOString();
+  for (let i = 0; i < findings.length; i += KVS_PAGE_SIZE) {
+    const slice = findings.slice(i, i + KVS_PAGE_SIZE);
+    const current = await Promise.all(slice.map(async (finding) => {
+      if (!finding.decisionRevision) return undefined;
+      const key = exceptionScopeKey(issueKey, finding.decisionId, finding.decisionRevision, reviewFingerprint);
+      const state = await states.get(key);
+      if (!state?.expiresAt || state.expiresAt <= now || state.state === 'REJECTED' || state.state === 'WITHDRAWN') {
+        return undefined;
+      }
+      return getException(issueKey, state.token);
+    }));
+    records.push(...current.filter((record): record is ExceptionRecord => Boolean(record)));
+  }
+  return records;
 }
 
 export async function createException(input: {
@@ -304,20 +485,24 @@ export async function createException(input: {
   requestedByAccountId: string;
   requestedByDisplayName?: string;
   justification: string;
-}): Promise<ExceptionRecord> {
+  decisionRevision: string;
+  reviewFingerprint: string;
+}): Promise<{ record: ExceptionRecord; created: boolean }> {
   const normalizedKey = input.issueKey.trim().toUpperCase();
   if (!isValidIssueKey(normalizedKey)) {
     throw new Error(`Invalid Jira issue key: "${input.issueKey}"`);
   }
-  if (!isValidEntityId(input.decisionId)) {
+  const normalizedDecisionId = input.decisionId.trim();
+  if (!isValidEntityId(normalizedDecisionId)) {
     throw new Error(`Invalid decision ID: "${input.decisionId}"`);
   }
 
+  const now = Date.now();
   const id = generateId('exc');
   const record: ExceptionRecord = {
     id,
     issueKey: normalizedKey,
-    decisionId: input.decisionId.trim(),
+    decisionId: normalizedDecisionId,
     decisionTitle: sanitizeBoundedText(input.decisionTitle, 200),
     status: 'PENDING',
     requestedByAccountId: sanitizeBoundedText(input.requestedByAccountId, 128),
@@ -325,45 +510,155 @@ export async function createException(input: {
       ? sanitizeBoundedText(input.requestedByDisplayName, 128)
       : undefined,
     justification: sanitizeBoundedText(input.justification, 2000),
-    createdAt: new Date().toISOString(),
+    createdAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + EXCEPTION_VALIDITY_MS).toISOString(),
+    decisionRevision: input.decisionRevision,
+    reviewFingerprint: input.reviewFingerprint,
   };
 
-  const key = `${EXCEPTION_PREFIX}${normalizedKey}:${id}`;
-  assertValidKvsKey(key);
-  await kvs.set(key, record);
-  return record;
+  const scopeKey = exceptionScopeKey(normalizedKey, normalizedDecisionId, input.decisionRevision, input.reviewFingerprint);
+  const conditions = new Filter<GovernanceState>()
+    .or('token', FilterConditions.notExists())
+    .or('expiresAt', FilterConditions.lessThanEqualTo(record.createdAt));
+  const transaction = kvs.transact()
+    .set<GovernanceState>(scopeKey, { token: id, state: 'PENDING', expiresAt: record.expiresAt }, { entityName: GOVERNANCE_STATE_ENTITY, conditions })
+    .set(`${EXCEPTION_PREFIX}${normalizedKey}:${id}`, record);
+  addAuditToTransaction(transaction, {
+    eventType: 'EXCEPTION_REQUESTED',
+    issueKey: normalizedKey,
+    decisionId: normalizedDecisionId,
+    decisionTitle: record.decisionTitle,
+    actorAccountId: record.requestedByAccountId,
+    actorDisplayName: record.requestedByDisplayName,
+    justification: record.justification,
+    metadata: { exceptionId: id, policyRevision: input.decisionRevision, expiresAt: record.expiresAt ?? '' },
+  });
+  try {
+    await transaction.execute();
+    return { record, created: true };
+  } catch (error) {
+    const current = await kvs.entity<GovernanceState>(GOVERNANCE_STATE_ENTITY).get(scopeKey);
+    if (current?.expiresAt && current.expiresAt > record.createdAt) {
+      const existing = await getException(normalizedKey, current.token);
+      if (existing) return { record: existing, created: false };
+    }
+    throw error;
+  }
+}
+
+export async function getException(issueKey: string, exceptionId: string): Promise<ExceptionRecord | undefined> {
+  const normalizedKey = issueKey.trim().toUpperCase();
+  if (!isValidIssueKey(normalizedKey) || !isValidEntityId(exceptionId)) return undefined;
+  return kvs.get<ExceptionRecord>(`${EXCEPTION_PREFIX}${normalizedKey}:${exceptionId.trim()}`);
 }
 
 export async function resolveException(
-  issueKey: string,
-  exceptionId: string,
+  existing: ExceptionRecord,
   status: Extract<ExceptionStatus, 'APPROVED' | 'REJECTED'>,
-  actorAccountId: string
-): Promise<{ record?: ExceptionRecord; alreadyResolved?: boolean }> {
-  const normalizedKey = issueKey.trim().toUpperCase();
-  if (!isValidIssueKey(normalizedKey) || !isValidEntityId(exceptionId)) {
-    return {};
-  }
-
-  const key = `${EXCEPTION_PREFIX}${normalizedKey}:${exceptionId.trim()}`;
-  const existing = await kvs.get<ExceptionRecord>(key);
-  if (!existing) return {};
-
-  if (existing.status !== 'PENDING') {
-    return { record: existing, alreadyResolved: true };
+  actor: { accountId: string; displayName: string },
+): Promise<{ record: ExceptionRecord; resolved: boolean }> {
+  if (existing.status !== 'PENDING') return { record: existing, resolved: false };
+  const resolvedAt = new Date().toISOString();
+  if (!existing.reviewFingerprint || !existing.decisionRevision ||
+    !existing.expiresAt || existing.expiresAt <= resolvedAt ||
+    existing.requestedByAccountId === actor.accountId) {
+    throw new Error('The exception no longer has a valid review scope.');
   }
 
   const updated: ExceptionRecord = {
     ...existing,
     status,
-    resolvedAt: new Date().toISOString(),
-    resolvedByAccountId: sanitizeBoundedText(actorAccountId, 128),
-    selfApproved:
-      status === 'APPROVED' && existing.requestedByAccountId === actorAccountId,
+    resolvedAt,
+    resolvedByAccountId: actor.accountId,
+    resolvedByDisplayName: sanitizeBoundedText(actor.displayName, 128) || undefined,
   };
+  const scopeKey = exceptionScopeKey(existing.issueKey, existing.decisionId, existing.decisionRevision, existing.reviewFingerprint);
+  const conditions = new Filter<GovernanceState>()
+    .and('token', FilterConditions.equalTo(existing.id))
+    .and('state', FilterConditions.equalTo('PENDING'))
+    .and('expiresAt', FilterConditions.greaterThan(resolvedAt));
+  const transaction = kvs.transact()
+    .set<GovernanceState>(scopeKey, { token: existing.id, state: status, expiresAt: status === 'REJECTED' ? resolvedAt : updated.expiresAt }, {
+      entityName: GOVERNANCE_STATE_ENTITY,
+      conditions,
+    })
+    .set(`${EXCEPTION_PREFIX}${existing.issueKey}:${existing.id}`, updated);
+  addAuditToTransaction(transaction, {
+    eventType: status === 'APPROVED' ? 'EXCEPTION_APPROVED' : 'EXCEPTION_REJECTED',
+    issueKey: existing.issueKey,
+    decisionId: existing.decisionId,
+    decisionTitle: existing.decisionTitle,
+    actorAccountId: actor.accountId,
+    actorDisplayName: actor.displayName,
+    metadata: { exceptionId: existing.id, policyRevision: existing.decisionRevision, expiresAt: existing.expiresAt },
+  });
+  try {
+    await transaction.execute();
+    return { record: updated, resolved: true };
+  } catch (error) {
+    const current = await getException(existing.issueKey, existing.id);
+    if (current && current.status !== 'PENDING') return { record: current, resolved: false };
+    throw error;
+  }
+}
 
-  await kvs.set(key, updated);
-  return { record: updated };
+export async function withdrawException(
+  existing: ExceptionRecord,
+  actor: { accountId: string; displayName?: string },
+): Promise<{ record: ExceptionRecord; withdrawn: boolean }> {
+  if (existing.status !== 'PENDING') return { record: existing, withdrawn: false };
+  const resolvedAt = new Date().toISOString();
+  if (
+    !existing.reviewFingerprint ||
+    !existing.decisionRevision ||
+    !existing.expiresAt ||
+    existing.expiresAt <= resolvedAt ||
+    existing.requestedByAccountId !== actor.accountId
+  ) {
+    throw new Error('Only the requester can withdraw an active pending exception.');
+  }
+
+  const updated: ExceptionRecord = {
+    ...existing,
+    status: 'WITHDRAWN',
+    resolvedAt,
+    resolvedByAccountId: actor.accountId,
+    resolvedByDisplayName: actor.displayName ? sanitizeBoundedText(actor.displayName, 128) : undefined,
+  };
+  const scopeKey = exceptionScopeKey(
+    existing.issueKey,
+    existing.decisionId,
+    existing.decisionRevision,
+    existing.reviewFingerprint,
+  );
+  const conditions = new Filter<GovernanceState>()
+    .and('token', FilterConditions.equalTo(existing.id))
+    .and('state', FilterConditions.equalTo('PENDING'))
+    .and('expiresAt', FilterConditions.greaterThan(resolvedAt));
+  const transaction = kvs.transact()
+    .set<GovernanceState>(
+      scopeKey,
+      { token: existing.id, state: 'WITHDRAWN', expiresAt: resolvedAt },
+      { entityName: GOVERNANCE_STATE_ENTITY, conditions },
+    )
+    .set(`${EXCEPTION_PREFIX}${existing.issueKey}:${existing.id}`, updated);
+  addAuditToTransaction(transaction, {
+    eventType: 'EXCEPTION_WITHDRAWN',
+    issueKey: existing.issueKey,
+    decisionId: existing.decisionId,
+    decisionTitle: existing.decisionTitle,
+    actorAccountId: actor.accountId,
+    actorDisplayName: actor.displayName,
+    metadata: { exceptionId: existing.id, policyRevision: existing.decisionRevision },
+  });
+  try {
+    await transaction.execute();
+    return { record: updated, withdrawn: true };
+  } catch (error) {
+    const current = await getException(existing.issueKey, existing.id);
+    if (current && current.status !== 'PENDING') return { record: current, withdrawn: false };
+    throw error;
+  }
 }
 
 export async function listExceptionsForIssue(issueKey: string): Promise<ExceptionRecord[]> {
@@ -374,14 +669,7 @@ export async function listExceptionsForIssue(issueKey: string): Promise<Exceptio
   return records.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
-export async function listAllExceptions(maxItems = 100): Promise<ExceptionRecord[]> {
-  const records = await listByPrefix<ExceptionRecord>(EXCEPTION_PREFIX, maxItems);
-  return records.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-}
-
-export async function appendAuditEvent(
-  event: Omit<AuditEvent, 'id' | 'timestamp'>
-): Promise<AuditEvent> {
+function addAuditToTransaction(transaction: ReturnType<typeof kvs.transact>, event: AuditInput): AuditEvent {
   const timestamp = new Date().toISOString();
   const id = generateId('aud');
   const normalizedIssueKey =
@@ -405,14 +693,21 @@ export async function appendAuditEvent(
   const invertedTs = makeInvertedTimestampKey(timestamp);
   const globalKey = `${AUDIT_PREFIX}${invertedTs}:${id}`;
   assertValidKvsKey(globalKey);
-  await kvs.set(globalKey, record);
+  transaction.set(globalKey, record);
 
   if (normalizedIssueKey) {
     const issueAuditKey = `${ISSUE_AUDIT_PREFIX}${normalizedIssueKey}:${invertedTs}:${id}`;
     assertValidKvsKey(issueAuditKey);
-    await kvs.set(issueAuditKey, record);
+    transaction.set(issueAuditKey, record);
   }
 
+  return record;
+}
+
+export async function appendAuditEvent(event: AuditInput): Promise<AuditEvent> {
+  const transaction = kvs.transact();
+  const record = addAuditToTransaction(transaction, event);
+  await transaction.execute();
   return record;
 }
 

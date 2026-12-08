@@ -1,9 +1,9 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import ForgeReconciler, {
-  Badge,
   Box,
   Button,
   ButtonGroup,
+  Code,
   DynamicTable,
   EmptyState,
   Heading,
@@ -38,11 +38,26 @@ import ForgeReconciler, {
   xcss,
 } from '@forge/react';
 import { callResolver } from './bridgeClient';
+import {
+  DecisionEvidence,
+  DecisionSource,
+  displayScanStatus,
+  exceptionStatusPresentation,
+  formatAuditEventLabel,
+  formatDomainLabel,
+  isRenderableAccountId,
+  resolveFullUrl,
+  scanStatusPresentation,
+  severityAppearance,
+} from './scanPresentation';
 import type {
   AuditEvent,
+  DecisionDomain,
   DecisionRecord,
+  DecisionSeverity,
   ExceptionRecord,
   MatchedDecision,
+  RequiredControlMode,
   ScanResult,
   ScanStatus,
   TeamworkGraphSummary,
@@ -64,7 +79,12 @@ interface DashboardResponse {
   exceptions: ExceptionRecord[];
   auditEvents: AuditEvent[];
   confluencePages: ConfluencePageSummary[];
-  graphContext: TeamworkGraphSummary;
+  graphContext?: TeamworkGraphSummary;
+  viewerAccountId?: string;
+  canManagePolicies?: boolean;
+  canResolveExceptionIds?: string[];
+  withdrawableExceptionIds?: string[];
+  mcpStatus?: { readOnly: boolean; tools: string[] };
   error?: string;
 }
 
@@ -73,6 +93,30 @@ interface SimpleActionResponse {
   error?: string;
   scannedCount?: number;
   conflictCount?: number;
+  failedCount?: number;
+  scans?: ScanResult[];
+  message?: string;
+}
+
+interface PolicyPreview {
+  title: string;
+  constraintSummary: string;
+  keywords: string[];
+  forbiddenTerms: string[];
+  requiredTerms: string[];
+  requiredControlMode?: DecisionRecord['requiredControlMode'];
+  domain: DecisionDomain;
+  severity: DecisionSeverity;
+  ownerAccountId?: string;
+  confluencePageVersion?: number;
+  existingDecisionId?: string;
+  existingPageVersion?: number;
+}
+
+interface PreviewResponse {
+  ok: boolean;
+  preview?: PolicyPreview;
+  error?: string;
 }
 
 interface SimulationResponse {
@@ -127,11 +171,18 @@ const SEVERITY_OPTIONS = [
   { label: 'LOW', value: 'LOW' },
 ];
 
+const REQUIRED_CONTROL_MODE_OPTIONS: { label: string; value: RequiredControlMode }[] = [
+  { label: 'All listed controls required', value: 'ALL' },
+  { label: 'Any single control satisfies', value: 'ANY' },
+];
+
 const SAMPLE_CONFLICT_SPEC =
-  'PR #418 — Add FinTech signup funnel instrumentation: emit customer PII (email, full name) directly to Mixpanel third-party analytics from onboarding-worker.ts and store patient PHI notes in Postgres without AES-256 encryption.';
+  'Send customer onboarding PII (email and phone) to an external event collector (Mixpanel) for funnel metrics without encryption.';
 
 const SAMPLE_ALIGNED_SPEC =
-  'PR #419 — Upgrade PCI-DSS checkout service to use Stripe Vault tokenization with strict idempotency keys. Customer PII metadata is encrypted at rest with AES-256 via AWS KMS and immutable audit logs enabled.';
+  'Record customer onboarding events in the internal analytics pipeline with pseudonymization, encrypted at rest with AES-256 and KMS, without using any external event collector.';
+
+const IMPORT_TAB_INDEX = 1;
 
 function formatDate(iso?: string): string {
   if (!iso) return '-';
@@ -142,26 +193,19 @@ function formatDate(iso?: string): string {
   }
 }
 
-function isRenderableAccountId(accountId?: string): accountId is string {
-  if (!accountId) return false;
-  return (
-    accountId.length >= 10 &&
-    !['rovo-user', 'unknown-user', 'system-trigger'].includes(accountId)
-  );
-}
-
-function resolveFullUrl(url: string | undefined, siteUrl?: string): string | undefined {
-  if (!url) return undefined;
-  if (url.startsWith('https://')) return url;
-  if (url.startsWith('/wiki/') && siteUrl) {
-    return `${siteUrl.replace(/\/$/, '')}${url}`;
-  }
-  return undefined;
-}
-
 function buildIssueUrl(issueKey: string, siteUrl?: string): string | undefined {
   if (!siteUrl || !issueKey) return undefined;
   return `${siteUrl.replace(/\/$/, '')}/browse/${issueKey}`;
+}
+
+function prGatePresentation(status: ScanStatus): {
+  label: string;
+  appearance: 'success' | 'removed' | 'moved' | 'default';
+} {
+  if (status === 'CONFLICT') return { label: 'Recommend holding PR', appearance: 'removed' };
+  if (status === 'ALIGNED') return { label: 'Ready for PR', appearance: 'success' };
+  if (status === 'NO_POLICIES') return { label: 'No policies active', appearance: 'default' };
+  return { label: 'Check unavailable', appearance: 'moved' };
 }
 
 const ProjectPageApp = (): React.ReactElement => {
@@ -169,13 +213,20 @@ const ProjectPageApp = (): React.ReactElement => {
   const [loading, setLoading] = useState(true);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [data, setData] = useState<DashboardResponse | null>(null);
+  const loadRequest = useRef(0);
+  const [selectedTab, setSelectedTab] = useState(0);
   const [domainFilter, setDomainFilter] = useState('ALL');
   const [spaceFilter, setSpaceFilter] = useState('');
+  const [importDraft, setImportDraft] = useState<{
+    page: ConfluencePageSummary;
+    preview: PolicyPreview;
+  } | null>(null);
   const [banner, setBanner] = useState<{
     appearance: 'success' | 'error' | 'information';
     title: string;
     body: string;
   } | null>(null);
+  const [modalError, setModalError] = useState<string | null>(null);
 
   // Manual register modal
   const [createOpen, setCreateOpen] = useState(false);
@@ -184,6 +235,7 @@ const ProjectPageApp = (): React.ReactElement => {
   const [keywords, setKeywords] = useState('');
   const [forbiddenTerms, setForbiddenTerms] = useState('');
   const [requiredTerms, setRequiredTerms] = useState('');
+  const [requiredControlMode, setRequiredControlMode] = useState<RequiredControlMode>('ALL');
   const [domain, setDomain] = useState('FINTECH');
   const [severity, setSeverity] = useState('HIGH');
   const [confluenceUrl, setConfluenceUrl] = useState('');
@@ -191,6 +243,11 @@ const ProjectPageApp = (): React.ReactElement => {
   // Pre-PR Simulator state
   const [simSpec, setSimSpec] = useState('');
   const [simResult, setSimResult] = useState<SimulationResponse | null>(null);
+
+  const updateSpec = (value: string): void => {
+    setSimSpec(value);
+    setSimResult(null);
+  };
 
   const projectKey =
     (context?.extension as { project?: { key?: string } } | undefined)?.project?.key ??
@@ -204,63 +261,103 @@ const ProjectPageApp = (): React.ReactElement => {
     setKeywords('');
     setForbiddenTerms('');
     setRequiredTerms('');
+    setRequiredControlMode('ALL');
     setDomain('FINTECH');
     setSeverity('HIGH');
     setConfluenceUrl('');
+    setModalError(null);
+  };
+
+  const closeCreateModal = (): void => {
+    setCreateOpen(false);
+    resetCreateForm();
   };
 
   const loadDashboard = useCallback(async (spaceKey?: string) => {
+    const requestId = ++loadRequest.current;
     setLoading(true);
     try {
       const res = await callResolver<DashboardResponse>('getDashboardData', {
         spaceKey: spaceKey || undefined,
       });
+      if (requestId !== loadRequest.current) return;
       setData(res);
       if (!res.ok && res.error) {
         setBanner({ appearance: 'error', title: 'Load Error', body: res.error });
       }
     } catch (error) {
+      if (requestId !== loadRequest.current) return;
       setBanner({
         appearance: 'error',
         title: 'Connection Error',
         body: error instanceof Error ? error.message : 'Unable to load governance dashboard.',
       });
     } finally {
-      setLoading(false);
+      if (requestId === loadRequest.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     void loadDashboard();
+    return () => {
+      ++loadRequest.current;
+    };
   }, [loadDashboard]);
 
-  const handleImportPage = async (page: ConfluencePageSummary): Promise<void> => {
-    setBusyKey(`import:${page.id}`);
+  const handlePreviewPage = async (page: ConfluencePageSummary): Promise<void> => {
+    setBusyKey(`preview:${page.id}`);
     setBanner(null);
+    setModalError(null);
     try {
-      const res = await callResolver<SimpleActionResponse>('importConfluenceDecision', {
-        pageId: page.id,
-      });
-      if (res.ok) {
-        setBanner({
-          appearance: 'success',
-          title: 'Confluence RFC Imported',
-          body: `"${page.title}" was parsed deterministically and registered as an ACTIVE guardrail.`,
-        });
-        await loadDashboard(spaceFilter);
+      const res = await callResolver<PreviewResponse>('previewConfluenceDecision', { pageId: page.id });
+      if (res.ok && res.preview) {
+        setImportDraft({ page, preview: res.preview });
       } else {
         setBanner({
           appearance: 'error',
-          title: 'Import Failed',
-          body: res.error ?? 'Could not import page.',
+          title: 'Policy preview unavailable',
+          body: res.error ?? 'Could not preview the Confluence page.',
         });
       }
-    } catch (error) {
+    } catch {
       setBanner({
         appearance: 'error',
-        title: 'Import Failed',
-        body: error instanceof Error ? error.message : 'Network error importing page.',
+        title: 'Policy preview unavailable',
+        body: 'Could not preview the Confluence page. Try again.',
       });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleImportPage = async (): Promise<void> => {
+    if (!importDraft) return;
+    const { page, preview } = importDraft;
+    const refresh = Boolean(preview.existingDecisionId);
+    setBusyKey(`import:${page.id}`);
+    setModalError(null);
+    try {
+      const res = await callResolver<SimpleActionResponse>('importConfluenceDecision', {
+        pageId: page.id,
+        expectedPageVersion: preview.confluencePageVersion,
+        refresh,
+      });
+      if (res.ok) {
+        setImportDraft(null);
+        setModalError(null);
+        setBanner({
+          appearance: 'success',
+          title: refresh ? 'Policy version updated' : 'Policy activated',
+          body: res.message ?? `“${preview.title}” will be used in future checks.`,
+        });
+        await loadDashboard(spaceFilter);
+      } else {
+        setModalError(res.error ?? 'Review the latest Confluence page and try again.');
+      }
+    } catch {
+      setModalError('Could not activate the policy. Review the source and try again.');
     } finally {
       setBusyKey(null);
     }
@@ -276,22 +373,22 @@ const ProjectPageApp = (): React.ReactElement => {
       if (res.ok) {
         setBanner({
           appearance: 'information',
-          title: 'Decision Superseded',
-          body: `"${decision.title}" is now marked SUPERSEDED and excluded from future drift alerts.`,
+          title: 'Policy superseded',
+          body: `“${decision.title}” is now marked SUPERSEDED and excluded from future drift alerts.`,
         });
         await loadDashboard(spaceFilter);
       } else {
         setBanner({
           appearance: 'error',
           title: 'Action Failed',
-          body: res.error ?? 'Could not supersede decision.',
+          body: res.error ?? 'Could not supersede policy.',
         });
       }
     } catch (error) {
       setBanner({
         appearance: 'error',
         title: 'Action Failed',
-        body: error instanceof Error ? error.message : 'Network error superseding decision.',
+        body: error instanceof Error ? error.message : 'Network error superseding policy.',
       });
     } finally {
       setBusyKey(null);
@@ -313,8 +410,8 @@ const ProjectPageApp = (): React.ReactElement => {
       if (res.ok) {
         setBanner({
           appearance: 'success',
-          title: `Exception ${resolution}`,
-          body: `Updated exception on ${exc.issueKey} and recorded immutable audit event.`,
+          title: resolution === 'APPROVED' ? 'Exception approved' : 'Exception rejected',
+          body: res.message ?? `Recorded the review for ${exc.issueKey} in the audit trail.`,
         });
         await loadDashboard(spaceFilter);
       } else {
@@ -335,6 +432,39 @@ const ProjectPageApp = (): React.ReactElement => {
     }
   };
 
+  const handleWithdrawException = async (exc: ExceptionRecord): Promise<void> => {
+    setBusyKey(`withdraw:${exc.id}`);
+    setBanner(null);
+    try {
+      const res = await callResolver<SimpleActionResponse>('withdrawException', {
+        issueKey: exc.issueKey,
+        exceptionId: exc.id,
+      });
+      if (res.ok) {
+        setBanner({
+          appearance: 'information',
+          title: 'Exception request withdrawn',
+          body: res.message ?? `Withdrew your exception request for ${exc.issueKey}.`,
+        });
+        await loadDashboard(spaceFilter);
+      } else {
+        setBanner({
+          appearance: 'error',
+          title: 'Withdrawal Failed',
+          body: res.error ?? 'Could not withdraw the exception request.',
+        });
+      }
+    } catch (error) {
+      setBanner({
+        appearance: 'error',
+        title: 'Withdrawal Failed',
+        body: error instanceof Error ? error.message : 'Network error withdrawing exception.',
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   const handleScanProject = async (): Promise<void> => {
     setBusyKey('scan-project');
     setBanner(null);
@@ -343,12 +473,28 @@ const ProjectPageApp = (): React.ReactElement => {
         projectKey,
       });
       if (res.ok) {
+        if (res.scans) {
+          const newScans = res.scans;
+          const checkedKeys = new Set(newScans.map((scan) => scan.issueKey));
+          setData(
+            (current) =>
+              current && {
+                ...current,
+                scans: [
+                  ...newScans,
+                  ...current.scans.filter((scan) => !checkedKeys.has(scan.issueKey)),
+                ].sort((left, right) => right.scannedAt.localeCompare(left.scannedAt)),
+              }
+          );
+        }
         setBanner({
           appearance: 'information',
-          title: 'Project Drift Scan Complete',
-          body: `Evaluated ${res.scannedCount ?? 0} recent issue(s) in ${projectKey}; detected ${res.conflictCount ?? 0} open conflict(s).`,
+          title: 'Recent issue check complete',
+          body: `Checked ${res.scannedCount ?? 0} issues and found ${res.conflictCount ?? 0} that need review.${
+            res.failedCount ? ` The check was unavailable for ${res.failedCount} issues.` : ''
+          }`,
         });
-        await loadDashboard(spaceFilter);
+        setSelectedTab(2);
       } else {
         setBanner({
           appearance: 'error',
@@ -369,41 +515,35 @@ const ProjectPageApp = (): React.ReactElement => {
 
   const handleCreateManual = async (): Promise<void> => {
     setBusyKey('create-manual');
-    setBanner(null);
+    setModalError(null);
     try {
       const res = await callResolver<SimpleActionResponse>('createDecisionManual', {
         title,
         constraintSummary: summary,
-        keywords,
+        keywords: keywords.trim() || undefined,
         forbiddenTerms,
         requiredTerms,
+        requiredControlMode,
         domain,
         severity,
         confluenceUrl: confluenceUrl || undefined,
       });
       if (res.ok) {
         const createdTitle = title;
-        setCreateOpen(false);
-        resetCreateForm();
+        closeCreateModal();
         setBanner({
           appearance: 'success',
-          title: 'Decision Registered',
-          body: `"${createdTitle}" is now ACTIVE in DecisionTrace.`,
+          title: 'Policy activated',
+          body: `“${createdTitle}” is now active in DecisionTrace.`,
         });
         await loadDashboard(spaceFilter);
       } else {
-        setBanner({
-          appearance: 'error',
-          title: 'Creation Failed',
-          body: res.error ?? 'Could not create decision.',
-        });
+        setModalError(res.error ?? 'Could not activate the policy.');
       }
     } catch (error) {
-      setBanner({
-        appearance: 'error',
-        title: 'Creation Failed',
-        body: error instanceof Error ? error.message : 'Network error creating decision.',
-      });
+      setModalError(
+        error instanceof Error ? error.message : 'Network error activating policy.'
+      );
     } finally {
       setBusyKey(null);
     }
@@ -432,7 +572,7 @@ const ProjectPageApp = (): React.ReactElement => {
       <Box xcss={containerStyle}>
         <Inline space="space.150" alignBlock="center">
           <Spinner size="large" />
-          <Text>Loading DecisionTrace Governance Registry &amp; Teamwork Graph context...</Text>
+          <Text>Loading project policy checks…</Text>
         </Inline>
       </Box>
     );
@@ -445,12 +585,24 @@ const ProjectPageApp = (): React.ReactElement => {
       ? decisions
       : decisions.filter((d) => d.domain === domainFilter);
   const scans = data?.scans ?? [];
-  const conflictScans = scans.filter((s) => s.status === 'CONFLICT');
+  const conflictScans = scans.filter((scan) => scan.status === 'CONFLICT');
   const exceptions = data?.exceptions ?? [];
-  const pendingExceptions = exceptions.filter((e) => e.status === 'PENDING');
+  const pendingExceptions = exceptions.filter(
+    (exception) =>
+      exception.status === 'PENDING' &&
+      (!exception.expiresAt || new Date(exception.expiresAt).getTime() > Date.now())
+  );
   const auditEvents = data?.auditEvents ?? [];
   const confluencePages = data?.confluencePages ?? [];
   const graphContext = data?.graphContext;
+  const mcpStatus = data?.mcpStatus ?? {
+    readOnly: true,
+    tools: ['check-decision-conflicts', 'list-active-decisions'],
+  };
+  const viewerAccountId = data?.viewerAccountId;
+  const canManagePolicies = data?.canManagePolicies === true;
+  const reviewableExceptions = new Set(data?.canResolveExceptionIds);
+  const withdrawableExceptions = new Set(data?.withdrawableExceptionIds);
   const registeredPageIds = new Set(
     activeDecisions.map((d) => d.confluencePageId).filter((id): id is string => Boolean(id))
   );
@@ -461,37 +613,74 @@ const ProjectPageApp = (): React.ReactElement => {
     CREATE_DOMAIN_OPTIONS.find((o) => o.value === domain) ?? CREATE_DOMAIN_OPTIONS[0];
   const selectedCreateSeverity =
     SEVERITY_OPTIONS.find((o) => o.value === severity) ?? SEVERITY_OPTIONS[0];
+  const selectedRequiredModeOption =
+    REQUIRED_CONTROL_MODE_OPTIONS.find((o) => o.value === requiredControlMode) ??
+    REQUIRED_CONTROL_MODE_OPTIONS[0];
+  const importBusy = Boolean(importDraft && busyKey === `import:${importDraft.page.id}`);
+  const sourceIsCurrent = Boolean(
+    importDraft?.preview.existingDecisionId &&
+      importDraft.preview.confluencePageVersion !== undefined &&
+      importDraft.preview.confluencePageVersion === importDraft.preview.existingPageVersion
+  );
+  const previewHasControls = Boolean(
+    importDraft && (importDraft.preview.forbiddenTerms.length || importDraft.preview.requiredTerms.length)
+  );
+  const previewVersionKnown = importDraft?.preview.confluencePageVersion !== undefined;
+  const canSubmitManualPolicy = Boolean(
+    title.trim() && summary.trim() && (forbiddenTerms.trim() || requiredTerms.trim())
+  );
+  const simulationStatus = displayScanStatus(simResult?.status, simResult?.evaluatedDecisionCount);
+  const simulationPrGate = prGatePresentation(simulationStatus);
+  const importSourceUrl = resolveFullUrl(importDraft?.page.webUrl, siteUrl);
+
+  const graphOwners = graphContext?.pageOwners ?? [];
+  const graphContributorsCount = graphContext?.pageContributors?.length ?? 0;
+  const graphTeams = graphContext?.teams ?? [];
+  const graphEscalationPaths = graphContext?.escalationPathCount ?? 0;
+
+  if (!data?.ok) {
+    return (
+      <Box xcss={containerStyle}>
+        <Stack space="space.150" alignInline="start">
+          <SectionMessage appearance="error" title="Project policy data unavailable">
+            <Text>{banner?.body ?? 'Could not load DecisionTrace for this project.'}</Text>
+          </SectionMessage>
+          <LoadingButton appearance="primary" isLoading={loading} onClick={() => void loadDashboard(spaceFilter)}>
+            Retry
+          </LoadingButton>
+        </Stack>
+      </Box>
+    );
+  }
 
   return (
     <Box xcss={containerStyle}>
       <Stack space="space.250">
-        {/* Header */}
-        <Inline spread="space-between" alignBlock="center">
+        <Inline spread="space-between" alignBlock="center" shouldWrap>
           <Stack space="space.050">
-            <Heading as="h1">DecisionTrace Governance Registry</Heading>
+            <Heading as="h1">DecisionTrace Registry</Heading>
             <Text color="color.text.subtle">
-              Turn Confluence architectural &amp; compliance RFCs into live Jira guardrails,
-              Teamwork Graph context, and pre-PR MCP checks.
+              Check {projectKey || 'this project'} against approved Confluence policies.
             </Text>
           </Stack>
           <ButtonGroup>
             <LoadingButton
               appearance="subtle"
               isLoading={busyKey === 'scan-project'}
-              isDisabled={busyKey !== null}
+              isDisabled={busyKey !== null || loading || activeDecisions.length === 0}
               onClick={() => void handleScanProject()}
             >
-              Scan Project Issues
+              Check recent issues
             </LoadingButton>
-            <Button
-              appearance="primary"
-              onClick={() => {
-                resetCreateForm();
-                setCreateOpen(true);
-              }}
-            >
-              Register Decision
-            </Button>
+            {canManagePolicies && activeDecisions.length > 0 && (
+              <Button
+                appearance="primary"
+                isDisabled={busyKey !== null || loading}
+                onClick={() => setSelectedTab(IMPORT_TAB_INDEX)}
+              >
+                Import a policy
+              </Button>
+            )}
           </ButtonGroup>
         </Inline>
 
@@ -509,12 +698,42 @@ const ProjectPageApp = (): React.ReactElement => {
           </SectionMessage>
         )}
 
-        {/* KPI Cards */}
+        {activeDecisions.length === 0 && (
+          <SectionMessage
+            appearance="information"
+            title="Set up the first policy"
+            actions={
+              canManagePolicies
+                ? [
+                    <SectionMessageAction key="import" onClick={() => setSelectedTab(IMPORT_TAB_INDEX)}>
+                      Import from Confluence
+                    </SectionMessageAction>,
+                    <SectionMessageAction
+                      key="manual"
+                      onClick={() => {
+                        resetCreateForm();
+                        setCreateOpen(true);
+                      }}
+                    >
+                      Create a policy
+                    </SectionMessageAction>,
+                  ]
+                : undefined
+            }
+          >
+            <Text>
+              {canManagePolicies
+                ? 'Review an approved Confluence policy, activate it, then open a Jira issue to see its first check.'
+                : 'Ask a Jira administrator to activate a policy before running checks.'}
+            </Text>
+          </SectionMessage>
+        )}
+
         <Inline space="space.200" shouldWrap>
           <Box xcss={kpiCardStyle}>
             <Stack space="space.050">
               <Text size="small" color="color.text.subtlest">
-                Active Guardrails
+                Active policies
               </Text>
               <Heading as="h2">{activeDecisions.length}</Heading>
             </Stack>
@@ -522,7 +741,7 @@ const ProjectPageApp = (): React.ReactElement => {
           <Box xcss={kpiCardStyle}>
             <Stack space="space.050">
               <Text size="small" color="color.text.subtlest">
-                Issues Evaluated
+                Recent issue checks
               </Text>
               <Heading as="h2">{scans.length}</Heading>
             </Stack>
@@ -530,7 +749,7 @@ const ProjectPageApp = (): React.ReactElement => {
           <Box xcss={kpiCardStyle}>
             <Stack space="space.050">
               <Text size="small" color="color.text.subtlest">
-                Open Drift Conflicts
+                Issues needing review
               </Text>
               <Heading as="h2">{conflictScans.length}</Heading>
             </Stack>
@@ -538,82 +757,103 @@ const ProjectPageApp = (): React.ReactElement => {
           <Box xcss={kpiCardStyle}>
             <Stack space="space.050">
               <Text size="small" color="color.text.subtlest">
-                Pending Exceptions
+                Pending exceptions
               </Text>
               <Heading as="h2">{pendingExceptions.length}</Heading>
             </Stack>
           </Box>
-          <Box xcss={kpiCardStyle}>
-            <Stack space="space.075">
-              <Text size="small" color="color.text.subtlest">
-                Teamwork Graph
-              </Text>
-              <Lozenge appearance={graphContext?.echoOk ? 'success' : 'default'}>
-                {graphContext?.echoOk ? 'CONNECTED' : 'FALLBACK'}
-              </Lozenge>
-            </Stack>
-          </Box>
         </Inline>
 
-        {/* Teamwork Graph Live Context Summary Card */}
+        {/* Teamwork Graph Accountability Overview Card */}
         {graphContext && (
           <Box xcss={surfaceCardStyle}>
             <Stack space="space.100">
-              <Inline spread="space-between" alignBlock="center">
-                <Inline space="space.100" alignBlock="center">
-                  <Heading as="h4">Teamwork Graph Organizational Context</Heading>
-                  <Lozenge
-                    appearance={
-                      graphContext.source === 'TEAMWORK_GRAPH'
-                        ? 'inprogress'
-                        : graphContext.source === 'HYBRID'
-                          ? 'new'
-                          : 'default'
-                    }
-                  >
-                    {graphContext.source}
+              <Inline spread="space-between" alignBlock="center" shouldWrap>
+                <Inline space="space.100" alignBlock="center" shouldWrap>
+                  <Heading as="h4">Teamwork Graph accountability</Heading>
+                  <Lozenge appearance={graphContext.available ? 'success' : 'moved'}>
+                    {graphContext.available ? 'Teamwork Graph Active' : 'REST Fallback'}
                   </Lozenge>
                 </Inline>
-                <Text size="small" color="color.text.subtlest">
-                  {graphContext.relatedPages.length} pages · {graphContext.relatedIssues.length}{' '}
-                  issues · {graphContext.teams.length} teams · {graphContext.pageOwners.length}{' '}
-                  RFC owners
-                </Text>
+                <Inline space="space.150" alignBlock="center" shouldWrap>
+                  <Text size="small" color="color.text.subtle">
+                    Source owners: <Text weight="semibold">{graphOwners.length}</Text>
+                  </Text>
+                  <Text size="small" color="color.text.subtle">
+                    Active contributors: <Text weight="semibold">{graphContributorsCount}</Text>
+                  </Text>
+                  <Text size="small" color="color.text.subtle">
+                    Owning teams: <Text weight="semibold">{graphTeams.length}</Text>
+                  </Text>
+                  <Text size="small" color="color.text.subtle">
+                    Escalation paths: <Text weight="semibold">{graphEscalationPaths}</Text>
+                  </Text>
+                </Inline>
               </Inline>
-              <Text size="small" color="color.text.subtle">
-                {graphContext.diagnosticNote}
-              </Text>
-              {(graphContext.teams.length > 0 || graphContext.pageOwners.length > 0) && (
-                <TagGroup>
-                  {graphContext.teams.map((t) => (
-                    <Tag key={t.ari} text={`Team: ${t.title ?? 'Team'}`} color="purpleLight" />
-                  ))}
-                  {graphContext.pageOwners.map((o) => (
-                    <Tag key={o.ari} text={`RFC Owner: ${o.title ?? 'Owner'}`} color="tealLight" />
-                  ))}
-                </TagGroup>
+
+              {(graphOwners.length > 0 || graphTeams.length > 0) && (
+                <Inline space="space.200" alignBlock="center" shouldWrap>
+                  {graphOwners.length > 0 && (
+                    <Inline space="space.075" alignBlock="center" shouldWrap>
+                      <Text size="small" color="color.text.subtle">
+                        Policy owners
+                      </Text>
+                      {graphOwners.slice(0, 5).map((owner) =>
+                        isRenderableAccountId(owner.id) ? (
+                          <User key={owner.ari} accountId={owner.id} />
+                        ) : (
+                          <Text key={owner.ari} size="small">
+                            {owner.title ?? owner.id ?? 'Policy owner'}
+                          </Text>
+                        )
+                      )}
+                    </Inline>
+                  )}
+                  {graphTeams.length > 0 && (
+                    <Inline space="space.075" alignBlock="center" shouldWrap>
+                      <Text size="small" color="color.text.subtle">
+                        Escalation teams
+                      </Text>
+                      <TagGroup>
+                        {graphTeams.slice(0, 6).map((team) => (
+                          <Tag
+                            key={team.ari}
+                            text={team.title ?? team.id ?? 'Atlassian Team'}
+                            color="purpleLight"
+                            isRemovable={false}
+                          />
+                        ))}
+                      </TagGroup>
+                    </Inline>
+                  )}
+                </Inline>
+              )}
+
+              {!graphContext.available && graphContext.diagnosticNote && (
+                <Text size="small" color="color.text.subtle">
+                  {graphContext.diagnosticNote}
+                </Text>
               )}
             </Stack>
           </Box>
         )}
 
-        {/* Main Tabbed Workspace */}
-        <Tabs id="decisiontrace-tabs">
+        <Tabs id="decisiontrace-tabs" selected={selectedTab} onChange={setSelectedTab}>
           <TabList>
-            <Tab>Decision Registry ({decisions.length})</Tab>
-            <Tab>Import Confluence RFCs ({confluencePages.length})</Tab>
-            <Tab>Issue Drift Monitor ({scans.length})</Tab>
-            <Tab>Exceptions &amp; Audit Log ({auditEvents.length})</Tab>
-            <Tab>Pre-PR Simulator &amp; MCP</Tab>
+            <Tab>Policies</Tab>
+            <Tab>Confluence import</Tab>
+            <Tab>Issue checks</Tab>
+            <Tab>Exceptions and audit</Tab>
+            <Tab>Pre-PR check</Tab>
           </TabList>
 
           {/* TAB 1: DECISION REGISTRY */}
           <TabPanel>
             <Box paddingBlockStart="space.200">
               <Stack space="space.150">
-                <Inline space="space.150" alignBlock="center">
+                <Inline space="space.150" alignBlock="end" shouldWrap>
                   <Box>
-                    <Label labelFor="domain-filter">Filter by Domain</Label>
+                    <Label labelFor="domain-filter">Filter by domain</Label>
                     <Select
                       inputId="domain-filter"
                       options={DOMAIN_FILTER_OPTIONS}
@@ -623,33 +863,34 @@ const ProjectPageApp = (): React.ReactElement => {
                       }}
                     />
                   </Box>
+                  {canManagePolicies && activeDecisions.length > 0 && (
+                    <Button
+                      appearance="subtle"
+                      isDisabled={busyKey !== null || loading}
+                      onClick={() => {
+                        resetCreateForm();
+                        setCreateOpen(true);
+                      }}
+                    >
+                      Create a policy
+                    </Button>
+                  )}
                 </Inline>
 
                 {filteredDecisions.length === 0 ? (
                   <EmptyState
-                    header="No Decisions Registered"
-                    description="Register a compliance guardrail manually or import existing Confluence RFC pages from the next tab."
-                    primaryAction={
-                      <Button
-                        appearance="primary"
-                        onClick={() => {
-                          resetCreateForm();
-                          setCreateOpen(true);
-                        }}
-                      >
-                        Register Decision
-                      </Button>
-                    }
+                    header={decisions.length > 0 ? 'No policies match this filter' : 'No policies to display'}
+                    description={decisions.length > 0 ? 'Choose another domain to see more policies.' : undefined}
                   />
                 ) : (
                   <DynamicTable
                     head={{
                       cells: [
-                        { key: 'title', content: 'Decision & Policy' },
+                      { key: 'title', content: 'Policy' },
                         { key: 'domain', content: 'Domain' },
                         { key: 'severity', content: 'Severity' },
                         { key: 'status', content: 'Status' },
-                        { key: 'rules', content: 'Guardrail Rules' },
+                      { key: 'rules', content: 'Controls' },
                         { key: 'actions', content: 'Actions' },
                       ],
                     }}
@@ -669,7 +910,9 @@ const ProjectPageApp = (): React.ReactElement => {
                                 <Inline space="space.100" alignBlock="center">
                                   {rfcHref && (
                                     <Link href={rfcHref} openNewTab>
-                                      Source Confluence RFC
+                                      {d.confluencePageVersion === undefined
+                                        ? 'Open source policy'
+                                        : `Open source policy · v${d.confluencePageVersion}`}
                                     </Link>
                                   )}
                                   {isRenderableAccountId(d.ownerAccountId) && (
@@ -681,20 +924,12 @@ const ProjectPageApp = (): React.ReactElement => {
                           },
                           {
                             key: 'domain',
-                            content: <Lozenge appearance="default">{d.domain}</Lozenge>,
+                            content: <Lozenge appearance="default">{formatDomainLabel(d.domain)}</Lozenge>,
                           },
                           {
                             key: 'severity',
                             content: (
-                              <Lozenge
-                                appearance={
-                                  d.severity === 'HIGH'
-                                    ? 'removed'
-                                    : d.severity === 'MEDIUM'
-                                      ? 'moved'
-                                      : 'default'
-                                }
-                              >
+                              <Lozenge appearance={severityAppearance(d.severity)}>
                                 {d.severity}
                               </Lozenge>
                             ),
@@ -712,10 +947,10 @@ const ProjectPageApp = (): React.ReactElement => {
                             content: (
                               <Stack space="space.025">
                                 <Text size="small">
-                                  Forbidden: {d.forbiddenTerms.join(', ') || 'None'}
+                                  Prohibited: {d.forbiddenTerms.join(', ') || 'None'}
                                 </Text>
                                 <Text size="small">
-                                  Required: {d.requiredTerms.join(', ') || 'None'}
+                                  {d.requiredControlMode === 'ANY' ? 'Any 1 control' : 'Required controls'} · {d.requiredTerms.join(', ') || 'None'}
                                 </Text>
                               </Stack>
                             ),
@@ -723,7 +958,7 @@ const ProjectPageApp = (): React.ReactElement => {
                           {
                             key: 'actions',
                             content:
-                              d.status === 'ACTIVE' ? (
+                              d.status === 'ACTIVE' && canManagePolicies ? (
                                 <LoadingButton
                                   appearance="subtle"
                                   spacing="compact"
@@ -733,9 +968,13 @@ const ProjectPageApp = (): React.ReactElement => {
                                 >
                                   Supersede
                                 </LoadingButton>
-                              ) : (
+                              ) : d.status === 'SUPERSEDED' ? (
                                 <Text size="small" color="color.text.subtlest">
                                   Archived
+                                </Text>
+                              ) : (
+                                <Text size="small" color="color.text.subtlest">
+                                  —
                                 </Text>
                               ),
                           },
@@ -753,12 +992,12 @@ const ProjectPageApp = (): React.ReactElement => {
           <TabPanel>
             <Box paddingBlockStart="space.200">
               <Stack space="space.150">
-                <Inline space="space.100" alignBlock="end">
+                <Inline space="space.100" alignBlock="end" shouldWrap>
                   <Box>
-                    <Label labelFor="space-filter">Confluence Space Key (optional)</Label>
+                    <Label labelFor="space-filter">Confluence space key (optional)</Label>
                     <Textfield
                       id="space-filter"
-                      placeholder="e.g. COMP or SD"
+                      placeholder="e.g. RISK"
                       value={spaceFilter}
                       onChange={(e) => setSpaceFilter(e.target.value)}
                     />
@@ -766,22 +1005,23 @@ const ProjectPageApp = (): React.ReactElement => {
                   <LoadingButton
                     appearance="subtle"
                     isLoading={loading}
+                    isDisabled={busyKey !== null}
                     onClick={() => void loadDashboard(spaceFilter)}
                   >
-                    Filter Pages
+                    Find pages
                   </LoadingButton>
                 </Inline>
 
                 {confluencePages.length === 0 ? (
                   <EmptyState
-                    header="No Confluence Pages Found"
-                    description="Check the Confluence space key or verify Confluence permissions for DecisionTrace."
+                    header="No Confluence pages found"
+                    description="Check the space key, your access to its pages, and whether Confluence is connected to DecisionTrace."
                   />
                 ) : (
                   <DynamicTable
                     head={{
                       cells: [
-                        { key: 'title', content: 'Confluence Page' },
+                        { key: 'title', content: 'Confluence page' },
                         { key: 'id', content: 'Page ID' },
                         { key: 'import', content: 'Action' },
                       ],
@@ -805,18 +1045,22 @@ const ProjectPageApp = (): React.ReactElement => {
                           { key: 'id', content: <Text size="small">{p.id}</Text> },
                           {
                             key: 'import',
-                            content: alreadyImported ? (
-                              <Lozenge appearance="success">REGISTERED</Lozenge>
-                            ) : (
+                            content: canManagePolicies ? (
                               <LoadingButton
-                                appearance="primary"
+                                appearance={alreadyImported ? 'subtle' : 'primary'}
                                 spacing="compact"
-                                isLoading={busyKey === `import:${p.id}`}
-                                isDisabled={busyKey !== null}
-                                onClick={() => void handleImportPage(p)}
+                                isLoading={busyKey === `preview:${p.id}`}
+                                isDisabled={busyKey !== null || loading}
+                                onClick={() => void handlePreviewPage(p)}
                               >
-                                Import as Guardrail
+                                {alreadyImported ? 'Review source version' : 'Preview policy'}
                               </LoadingButton>
+                            ) : alreadyImported ? (
+                              <Lozenge appearance="success">Active</Lozenge>
+                            ) : (
+                              <Text size="small" color="color.text.subtlest">
+                                Admin required
+                              </Text>
                             ),
                           },
                         ],
@@ -834,15 +1078,16 @@ const ProjectPageApp = (): React.ReactElement => {
             <Box paddingBlockStart="space.200">
               {scans.length === 0 ? (
                 <EmptyState
-                  header="No Issues Scanned Yet"
-                  description="Click 'Scan Project Issues' above or open any Jira issue to run a live Teamwork Graph conflict scan."
+                  header="No recent issue checks"
+                  description="Open a Jira issue and its DecisionTrace panel, or check recent issues in this project."
                   primaryAction={
                     <LoadingButton
                       appearance="primary"
                       isLoading={busyKey === 'scan-project'}
+                      isDisabled={busyKey !== null || loading || activeDecisions.length === 0}
                       onClick={() => void handleScanProject()}
                     >
-                      Scan Project Issues
+                      Check recent issues
                     </LoadingButton>
                   }
                 />
@@ -851,20 +1096,16 @@ const ProjectPageApp = (): React.ReactElement => {
                   head={{
                     cells: [
                       { key: 'issue', content: 'Issue' },
-                      { key: 'status', content: 'Governance Status' },
-                      { key: 'conflicts', content: 'Conflicts' },
-                      { key: 'source', content: 'Context Source' },
-                      { key: 'scannedAt', content: 'Last Scanned' },
+                      { key: 'status', content: 'Result' },
+                      { key: 'conflicts', content: 'Policy findings' },
+                      { key: 'source', content: 'Check source' },
+                      { key: 'scannedAt', content: 'Checked at' },
                     ],
                   }}
                   rows={scans.map((s) => {
                     const issueHref = buildIssueUrl(s.issueKey, siteUrl);
-                    const statusLabel =
-                      s.status === 'EXCEPTION'
-                        ? s.exceptionState === 'APPROVED'
-                          ? 'EXCEPTION APPROVED'
-                          : 'EXCEPTION PENDING'
-                        : s.status;
+                    const status = displayScanStatus(s.status, s.evaluatedDecisionCount);
+                    const result = scanStatusPresentation(status, s.exceptionState);
                     return {
                       key: s.issueKey,
                       cells: [
@@ -888,18 +1129,8 @@ const ProjectPageApp = (): React.ReactElement => {
                         {
                           key: 'status',
                           content: (
-                            <Lozenge
-                              appearance={
-                                s.status === 'ALIGNED'
-                                  ? 'success'
-                                  : s.status === 'CONFLICT'
-                                    ? 'removed'
-                                    : s.exceptionState === 'APPROVED'
-                                      ? 'inprogress'
-                                      : 'moved'
-                              }
-                            >
-                              {statusLabel}
+                            <Lozenge appearance={result.appearance}>
+                              {result.label}
                             </Lozenge>
                           ),
                         },
@@ -907,15 +1138,13 @@ const ProjectPageApp = (): React.ReactElement => {
                           key: 'conflicts',
                           content: (
                             <Text>
-                              {s.matchedDecisions.length === 0
-                                ? 'None'
-                                : s.matchedDecisions.map((m) => m.decisionTitle).join('; ')}
+                              {s.matchedDecisions.map((match) => match.decisionTitle).join(' · ') || '—'}
                             </Text>
                           ),
                         },
                         {
                           key: 'source',
-                          content: <Lozenge appearance="default">{s.graphContext.source}</Lozenge>,
+                          content: <Text size="small">{s.triggeredBy === 'TRIGGER' ? 'Jira update' : 'Requested check'}</Text>,
                         },
                         {
                           key: 'scannedAt',
@@ -935,7 +1164,7 @@ const ProjectPageApp = (): React.ReactElement => {
             <Box paddingBlockStart="space.200">
               <Stack space="space.250">
                 <Stack space="space.100">
-                  <Heading as="h3">Exception Requests ({exceptions.length})</Heading>
+                  <Heading as="h3">Exception requests ({exceptions.length})</Heading>
                   {exceptions.length === 0 ? (
                     <Text color="color.text.subtlest">No compliance exceptions requested yet.</Text>
                   ) : (
@@ -943,7 +1172,7 @@ const ProjectPageApp = (): React.ReactElement => {
                       head={{
                         cells: [
                           { key: 'issue', content: 'Issue' },
-                          { key: 'decision', content: 'Decision' },
+                          { key: 'decision', content: 'Policy' },
                           { key: 'justification', content: 'Justification' },
                           { key: 'status', content: 'Status' },
                           { key: 'actions', content: 'Review' },
@@ -951,6 +1180,12 @@ const ProjectPageApp = (): React.ReactElement => {
                       }}
                       rows={exceptions.map((e) => {
                         const issueHref = buildIssueUrl(e.issueKey, siteUrl);
+                        const exceptionStatus = exceptionStatusPresentation(e);
+                        const canResolve = reviewableExceptions.has(e.id);
+                        const canWithdraw = withdrawableExceptions.has(e.id);
+                        const isRequester = Boolean(
+                          viewerAccountId && e.requestedByAccountId === viewerAccountId
+                        );
                         return {
                           key: e.id,
                           cells: [
@@ -972,23 +1207,18 @@ const ProjectPageApp = (): React.ReactElement => {
                             {
                               key: 'status',
                               content: (
-                                <Lozenge
-                                  appearance={
-                                    e.status === 'APPROVED'
-                                      ? 'success'
-                                      : e.status === 'REJECTED'
-                                        ? 'removed'
-                                        : 'moved'
-                                  }
-                                >
-                                  {e.status}
-                                </Lozenge>
+                                <Stack space="space.050" alignInline="start">
+                                  <Lozenge appearance={exceptionStatus.appearance}>{exceptionStatus.label}</Lozenge>
+                                  {e.expiresAt && e.status !== 'WITHDRAWN' && (
+                                    <Text size="small" color="color.text.subtle">Expires {formatDate(e.expiresAt)}</Text>
+                                  )}
+                                </Stack>
                               ),
                             },
                             {
                               key: 'actions',
                               content:
-                                e.status === 'PENDING' ? (
+                                e.status === 'PENDING' && canResolve ? (
                                   <ButtonGroup>
                                     <LoadingButton
                                       appearance="primary"
@@ -1008,9 +1238,38 @@ const ProjectPageApp = (): React.ReactElement => {
                                       Reject
                                     </Button>
                                   </ButtonGroup>
-                                ) : (
+                                ) : e.status === 'PENDING' && canWithdraw ? (
+                                  <Stack space="space.050" alignInline="start">
+                                    <Text size="small" color="color.text.subtle">
+                                      Awaiting another reviewer (self-approval disabled)
+                                    </Text>
+                                    <LoadingButton
+                                      appearance="subtle"
+                                      spacing="compact"
+                                      isLoading={busyKey === `withdraw:${e.id}`}
+                                      isDisabled={busyKey !== null}
+                                      onClick={() => void handleWithdrawException(e)}
+                                    >
+                                      Withdraw request
+                                    </LoadingButton>
+                                  </Stack>
+                                ) : e.status === 'PENDING' ? (
+                                  <Text size="small" color="color.text.subtle">
+                                    {isRequester
+                                      ? 'Awaiting another reviewer (self-approval disabled)'
+                                      : 'Awaiting policy owner or admin review'}
+                                  </Text>
+                                ) : e.status === 'WITHDRAWN' ? (
+                                  <Text size="small" color="color.text.subtlest">
+                                    {e.resolvedAt ? `Withdrawn ${formatDate(e.resolvedAt)}` : 'Withdrawn'}
+                                  </Text>
+                                ) : e.resolvedAt ? (
                                   <Text size="small" color="color.text.subtlest">
                                     Resolved {formatDate(e.resolvedAt)}
+                                  </Text>
+                                ) : (
+                                  <Text size="small" color="color.text.subtlest">
+                                    —
                                   </Text>
                                 ),
                             },
@@ -1023,7 +1282,7 @@ const ProjectPageApp = (): React.ReactElement => {
                 </Stack>
 
                 <Stack space="space.100">
-                  <Heading as="h3">Immutable Governance Audit Trail ({auditEvents.length})</Heading>
+                  <Heading as="h3">Governance audit trail ({auditEvents.length})</Heading>
                   {auditEvents.length === 0 ? (
                     <Text color="color.text.subtlest">No audit events recorded yet.</Text>
                   ) : (
@@ -1033,7 +1292,7 @@ const ProjectPageApp = (): React.ReactElement => {
                           { key: 'time', content: 'Timestamp' },
                           { key: 'event', content: 'Event' },
                           { key: 'issue', content: 'Issue' },
-                          { key: 'decision', content: 'Decision' },
+                          { key: 'decision', content: 'Policy' },
                           { key: 'actor', content: 'Actor' },
                         ],
                       }}
@@ -1050,7 +1309,11 @@ const ProjectPageApp = (): React.ReactElement => {
                             },
                             {
                               key: 'event',
-                              content: <Lozenge appearance="default">{ev.eventType}</Lozenge>,
+                              content: (
+                                <Lozenge appearance="default">
+                                  {formatAuditEventLabel(ev.eventType)}
+                                </Lozenge>
+                              ),
                             },
                             {
                               key: 'issue',
@@ -1094,46 +1357,64 @@ const ProjectPageApp = (): React.ReactElement => {
           <TabPanel>
             <Box paddingBlockStart="space.200">
               <Stack space="space.200">
-                <SectionMessage
-                  appearance="information"
-                  title="Shift-Left Compliance via Atlassian MCP (rovo:mcp)"
-                >
-                  <Text>
-                    External AI coding agents (Claude Code, Cursor, Rovo Studio) can invoke the
-                    exact same deterministic DecisionTrace engine before opening a PR using the
-                    app&apos;s Forge MCP endpoint (enable under Atlassian Administration → Apps →
-                    Sites → Connected apps). Test any PR diff or feature spec live below:
-                  </Text>
-                </SectionMessage>
+                <Box xcss={surfaceCardStyle}>
+                  <Stack space="space.100">
+                    <Inline spread="space-between" alignBlock="center" shouldWrap>
+                      <Inline space="space.100" alignBlock="center" shouldWrap>
+                        <Heading as="h4">Atlassian MCP (rovo:mcp)</Heading>
+                        <Lozenge appearance="inprogress">
+                          {mcpStatus.readOnly ? 'Zero-Trust Read-Only Mode' : 'Configured'}
+                        </Lozenge>
+                      </Inline>
+                      <Text size="small" color="color.text.subtle">
+                        {mcpStatus.tools.length} read-only tools exposed
+                      </Text>
+                    </Inline>
+                    <Text size="small" color="color.text.subtle">
+                      External IDE coding agents (Claude Code, Cursor, VS Code) get instant shift-left drift
+                      checks before opening a pull request, while policy activation and exception approvals
+                      remain admin and human-gated inside Jira and Rovo.
+                    </Text>
+                    <Inline space="space.100" alignBlock="center" shouldWrap>
+                      <Text size="small" weight="semibold">
+                        Exposed tools:
+                      </Text>
+                      {mcpStatus.tools.map((tool) => (
+                        <Code key={tool}>{tool}</Code>
+                      ))}
+                    </Inline>
+                  </Stack>
+                </Box>
 
                 <Box xcss={surfaceCardStyle}>
                   <Stack space="space.150">
                     <Inline spread="space-between" alignBlock="center" shouldWrap>
-                      <Label labelFor="sim-spec">
-                        Paste a PR Diff, Architecture Proposal, or Feature Spec
-                      </Label>
+                      <Label labelFor="sim-spec">Proposed change</Label>
                       <ButtonGroup>
                         <Button
                           appearance="subtle"
                           spacing="compact"
-                          onClick={() => setSimSpec(SAMPLE_CONFLICT_SPEC)}
+                          isDisabled={busyKey !== null}
+                          onClick={() => updateSpec(SAMPLE_CONFLICT_SPEC)}
                         >
-                          Load FinTech/HealthTech Conflict Sample
+                          Try a conflicting draft
                         </Button>
                         <Button
                           appearance="subtle"
                           spacing="compact"
-                          onClick={() => setSimSpec(SAMPLE_ALIGNED_SPEC)}
+                          isDisabled={busyKey !== null}
+                          onClick={() => updateSpec(SAMPLE_ALIGNED_SPEC)}
                         >
-                          Load Compliant PCI-DSS Sample
+                          Try a compliant draft
                         </Button>
                       </ButtonGroup>
                     </Inline>
                     <TextArea
                       id="sim-spec"
-                      placeholder="Paste proposed code changes, data pipeline design, or ticket draft..."
+                      placeholder="Paste a draft specification or the relevant part of a diff."
                       value={simSpec}
-                      onChange={(e) => setSimSpec(e.target.value)}
+                      isDisabled={busyKey === 'simulate'}
+                      onChange={(e) => updateSpec(e.target.value)}
                       minimumRows={5}
                     />
                     <Inline space="space.100" alignBlock="center">
@@ -1143,56 +1424,57 @@ const ProjectPageApp = (): React.ReactElement => {
                         isDisabled={simSpec.trim().length < 10 || busyKey !== null}
                         onClick={() => void handleRunSimulation()}
                       >
-                        Run Pre-PR Conflict Check
+                        Check proposed change
                       </LoadingButton>
                       <Text size="small" color="color.text.subtlest">
-                        Evaluates against {activeDecisions.length} active guardrail(s) + Teamwork
-                        Graph context.
+                        {activeDecisions.length} active {activeDecisions.length === 1 ? 'policy' : 'policies'}
                       </Text>
                     </Inline>
                   </Stack>
                 </Box>
 
                 {simResult && !simResult.ok && (
-                  <SectionMessage appearance="error" title="Simulation Error">
+                  <SectionMessage appearance="error" title="Check unavailable">
                     <Text>{simResult.error ?? 'Unable to evaluate specification.'}</Text>
                   </SectionMessage>
                 )}
 
                 {simResult && simResult.ok && (
                   <Stack space="space.150">
+                    <Inline space="space.100" alignBlock="center" shouldWrap>
+                      <Lozenge appearance="inprogress">Advisory</Lozenge>
+                      <Text size="small" color="color.text.subtle">
+                        PR gate recommendation
+                      </Text>
+                      <Lozenge appearance={simulationPrGate.appearance}>
+                        {simulationPrGate.label}
+                      </Lozenge>
+                    </Inline>
+
                     <SectionMessage
-                      appearance={simResult.status === 'ALIGNED' ? 'success' : 'error'}
-                      title={
-                        simResult.status === 'ALIGNED'
-                          ? 'ALIGNED — Safe to Open PR'
-                          : `CONFLICT DETECTED (${simResult.matchedDecisions?.length ?? 0} violation(s)) — Block PR`
-                      }
+                      appearance={simulationStatus === 'ALIGNED' ? 'success' : 'warning'}
+                      title={scanStatusPresentation(simulationStatus).label}
                     >
                       <Text>
-                        Evaluated {simResult.evaluatedDecisionCount ?? 0} active decision(s) via{' '}
-                        {simResult.graphContext?.source ?? 'WORKSPACE'}.
+                        {simulationStatus === 'NO_POLICIES'
+                          ? 'Activate a policy in the registry before evaluating this draft.'
+                          : simulationStatus === 'UNSCANNED'
+                            ? 'Retry when the relevant policies are available.'
+                            : `Checked ${simResult.evaluatedDecisionCount ?? 0} active policies. Review this result before opening a pull request.`}
                       </Text>
                     </SectionMessage>
 
                     {(simResult.matchedDecisions ?? []).map((m) => (
                       <Box key={m.decisionId} xcss={surfaceCardStyle}>
                         <Stack space="space.075">
-                          <Inline spread="space-between" alignBlock="center">
-                            <Inline space="space.100" alignBlock="center">
-                              <Lozenge appearance={m.severity === 'HIGH' ? 'removed' : 'moved'}>
-                                {m.severity}
-                              </Lozenge>
-                              <Text weight="bold">{m.decisionTitle}</Text>
-                            </Inline>
-                            <Badge appearance="important">{m.confidenceScore}%</Badge>
+                          <Inline space="space.100" alignBlock="center" shouldWrap>
+                            <Lozenge appearance={severityAppearance(m.severity)}>
+                              {m.severity}
+                            </Lozenge>
+                            <Text weight="bold">{m.decisionTitle}</Text>
                           </Inline>
-                          <Text>{m.reason}</Text>
-                          {m.graphProvenance && (
-                            <Text size="small" color="color.text.information">
-                              {m.graphProvenance}
-                            </Text>
-                          )}
+                          <DecisionEvidence decision={m} />
+                          <DecisionSource decision={m} siteUrl={siteUrl} />
                         </Stack>
                       </Box>
                     ))}
@@ -1203,23 +1485,133 @@ const ProjectPageApp = (): React.ReactElement => {
           </TabPanel>
         </Tabs>
 
-        {/* Manual Register Decision Modal */}
         <ModalTransition>
-          {createOpen && (
+          {importDraft && (
             <Modal
               onClose={() => {
-                setCreateOpen(false);
-                resetCreateForm();
+                if (!importBusy) {
+                  setImportDraft(null);
+                  setModalError(null);
+                }
               }}
               width="medium"
             >
               <ModalHeader>
-                <ModalTitle>Register Organizational Decision</ModalTitle>
+                <ModalTitle>Review policy before activation</ModalTitle>
               </ModalHeader>
               <ModalBody>
                 <Stack space="space.150">
+                  {modalError && (
+                    <SectionMessage appearance="error" title="Policy activation failed">
+                      <Text>{modalError}</Text>
+                    </SectionMessage>
+                  )}
+                  <Stack space="space.050">
+                    <Heading as="h3">{importDraft.preview.title}</Heading>
+                    <Text>{importDraft.preview.constraintSummary}</Text>
+                  </Stack>
+                  <Inline space="space.075" alignBlock="center" shouldWrap>
+                    <Lozenge appearance="default">
+                      {formatDomainLabel(importDraft.preview.domain)}
+                    </Lozenge>
+                    <Lozenge appearance={severityAppearance(importDraft.preview.severity)}>
+                      {importDraft.preview.severity}
+                    </Lozenge>
+                    {importDraft.preview.confluencePageVersion !== undefined && (
+                      <Text size="small" color="color.text.subtle">
+                        Confluence version {importDraft.preview.confluencePageVersion}
+                      </Text>
+                    )}
+                    {importSourceUrl && (
+                      <Link href={importSourceUrl} openNewTab>
+                        Open in Confluence
+                      </Link>
+                    )}
+                  </Inline>
+                  <Stack space="space.050">
+                    <Text>
+                      <Text weight="semibold">Scope</Text> · {importDraft.preview.keywords.join(', ') || 'No keywords'}
+                    </Text>
+                    <Text>
+                      <Text weight="semibold">Prohibited patterns</Text> · {importDraft.preview.forbiddenTerms.join(', ') || 'None'}
+                    </Text>
+                    <Text>
+                      <Text weight="semibold">
+                        {importDraft.preview.requiredControlMode === 'ANY' ? 'At least one control required' : 'Required controls'}
+                      </Text>
+                      {' · '}{importDraft.preview.requiredTerms.join(', ') || 'None'}
+                    </Text>
+                  </Stack>
+                  {isRenderableAccountId(importDraft.preview.ownerAccountId) && (
+                    <Inline space="space.075" alignBlock="center">
+                      <Text size="small" color="color.text.subtle">Policy owner</Text>
+                      <User accountId={importDraft.preview.ownerAccountId} />
+                    </Inline>
+                  )}
+                  {!previewVersionKnown ? (
+                    <SectionMessage appearance="warning" title="Source version unavailable">
+                      <Text>Reopen the preview when the published Confluence version is available.</Text>
+                    </SectionMessage>
+                  ) : !previewHasControls ? (
+                    <SectionMessage appearance="warning" title="No controls found">
+                      <Text>Add prohibited patterns or required controls to the Confluence policy, then preview it again.</Text>
+                    </SectionMessage>
+                  ) : sourceIsCurrent ? (
+                    <Text color="color.text.subtle">This source version is already active.</Text>
+                  ) : importDraft.preview.existingDecisionId ? (
+                    <Text color="color.text.subtle">
+                      Activating this revision replaces the current policy for future checks.
+                    </Text>
+                  ) : null}
+                </Stack>
+              </ModalBody>
+              <ModalFooter>
+                <Button
+                  appearance="subtle"
+                  isDisabled={importBusy}
+                  onClick={() => {
+                    setImportDraft(null);
+                    setModalError(null);
+                  }}
+                >
+                  {sourceIsCurrent ? 'Close' : 'Cancel'}
+                </Button>
+                {!sourceIsCurrent && (
+                  <LoadingButton
+                    appearance="primary"
+                    isLoading={importBusy}
+                    isDisabled={busyKey !== null || !previewHasControls || !previewVersionKnown}
+                    onClick={() => void handleImportPage()}
+                  >
+                    {importDraft.preview.existingDecisionId ? 'Activate new revision' : 'Activate policy'}
+                  </LoadingButton>
+                )}
+              </ModalFooter>
+            </Modal>
+          )}
+        </ModalTransition>
+
+        {/* Manual Register Policy Modal */}
+        <ModalTransition>
+          {createOpen && (
+            <Modal
+              onClose={() => {
+                if (busyKey !== 'create-manual') closeCreateModal();
+              }}
+              width="medium"
+            >
+              <ModalHeader>
+                <ModalTitle>Create policy</ModalTitle>
+              </ModalHeader>
+              <ModalBody>
+                <Stack space="space.150">
+                  {modalError && (
+                    <SectionMessage appearance="error" title="Could not activate policy">
+                      <Text>{modalError}</Text>
+                    </SectionMessage>
+                  )}
                   <Box>
-                    <Label labelFor="m-title">Decision Title</Label>
+                    <Label labelFor="m-title">Policy title</Label>
                     <Textfield
                       id="m-title"
                       placeholder="e.g. RFC-001: PII Encryption & Analytics Prohibition"
@@ -1228,7 +1620,7 @@ const ProjectPageApp = (): React.ReactElement => {
                     />
                   </Box>
                   <Box>
-                    <Label labelFor="m-summary">Constraint Summary</Label>
+                    <Label labelFor="m-summary">Policy summary</Label>
                     <TextArea
                       id="m-summary"
                       placeholder="Describe the mandatory compliance or architectural rule..."
@@ -1237,7 +1629,7 @@ const ProjectPageApp = (): React.ReactElement => {
                       minimumRows={3}
                     />
                   </Box>
-                  <Inline space="space.150">
+                  <Inline space="space.150" shouldWrap>
                     <Box>
                       <Label labelFor="m-domain">Domain</Label>
                       <Select
@@ -1262,7 +1654,7 @@ const ProjectPageApp = (): React.ReactElement => {
                     </Box>
                   </Inline>
                   <Box>
-                    <Label labelFor="m-keywords">Topic Keywords (comma-separated)</Label>
+                    <Label labelFor="m-keywords">Topic keywords (comma-separated)</Label>
                     <Textfield
                       id="m-keywords"
                       placeholder="pii, customer data, telemetry, analytics"
@@ -1271,25 +1663,41 @@ const ProjectPageApp = (): React.ReactElement => {
                     />
                   </Box>
                   <Box>
-                    <Label labelFor="m-forbidden">Forbidden Patterns (comma-separated)</Label>
+                    <Label labelFor="m-forbidden">Prohibited patterns (comma-separated)</Label>
                     <Textfield
                       id="m-forbidden"
-                      placeholder="mixpanel, third-party analytics, plaintext, md5"
+                      placeholder="mixpanel, external event collector, plaintext, md5"
                       value={forbiddenTerms}
                       onChange={(e) => setForbiddenTerms(e.target.value)}
                     />
                   </Box>
                   <Box>
-                    <Label labelFor="m-required">Required Guardrails (comma-separated)</Label>
+                    <Label labelFor="m-required">Required controls (comma-separated)</Label>
                     <Textfield
                       id="m-required"
-                      placeholder="aes-256, kms, encrypted at rest"
+                      placeholder="pseudonymization, kms, aes-256"
                       value={requiredTerms}
                       onChange={(e) => setRequiredTerms(e.target.value)}
                     />
+                    <HelperMessage>
+                      Enter at least one prohibited pattern or required control to activate this policy.
+                    </HelperMessage>
                   </Box>
                   <Box>
-                    <Label labelFor="m-url">Confluence RFC URL (optional)</Label>
+                    <Label labelFor="m-required-mode">Required control mode</Label>
+                    <Select
+                      inputId="m-required-mode"
+                      options={REQUIRED_CONTROL_MODE_OPTIONS}
+                      value={selectedRequiredModeOption}
+                      onChange={(opt) => {
+                        if (opt && !Array.isArray(opt)) {
+                          setRequiredControlMode(opt.value === 'ANY' ? 'ANY' : 'ALL');
+                        }
+                      }}
+                    />
+                  </Box>
+                  <Box>
+                    <Label labelFor="m-url">Confluence policy URL (optional)</Label>
                     <Textfield
                       id="m-url"
                       placeholder="https://your-site.atlassian.net/wiki/spaces/COMP/pages/..."
@@ -1303,20 +1711,18 @@ const ProjectPageApp = (): React.ReactElement => {
               <ModalFooter>
                 <Button
                   appearance="subtle"
-                  onClick={() => {
-                    setCreateOpen(false);
-                    resetCreateForm();
-                  }}
+                  isDisabled={busyKey === 'create-manual'}
+                  onClick={closeCreateModal}
                 >
                   Cancel
                 </Button>
                 <LoadingButton
                   appearance="primary"
                   isLoading={busyKey === 'create-manual'}
-                  isDisabled={!title.trim() || !summary.trim() || busyKey !== null}
+                  isDisabled={!canSubmitManualPolicy || busyKey !== null}
                   onClick={() => void handleCreateManual()}
                 >
-                  Register Guardrail
+                  Activate policy
                 </LoadingButton>
               </ModalFooter>
             </Modal>

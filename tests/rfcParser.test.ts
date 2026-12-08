@@ -96,4 +96,58 @@ describe('Confluence RFC & Jira ADF Deterministic Parser', () => {
     const emptyDraft = parseConfluenceRfcToDecision('RFC-999: Short Policy Title', '<p>TBD</p>');
     assert.ok(emptyDraft.constraintSummary.length > 0);
   });
+
+  it('filters placeholder values (None, N/A, TBD) in explicit Forbidden Terms and Required Controls without prose fallback', () => {
+    const html = `
+      <p><strong>Domain:</strong> SECURITY</p>
+      <p><strong>Severity:</strong> MEDIUM</p>
+      <p><strong>Decision:</strong> Teams must never bypass security review and should follow encryption standards.</p>
+      <p><strong>Keywords:</strong> onboarding, telemetry</p>
+      <p><strong>Forbidden Terms:</strong> None</p>
+      <p><strong>Required Controls:</strong> N/A</p>
+    `;
+
+    const parsed = parseConfluenceRfcToDecision('RFC-101: Placeholder Handling Policy', html);
+    assert.deepEqual(parsed.forbiddenTerms, []);
+    assert.deepEqual(parsed.requiredTerms, []);
+
+    const multiPlaceholder = parseConfluenceRfcToDecision(
+      'RFC-102: Multi-Placeholder Policy',
+      '<p>Forbidden Terms: None, N/A, TBD, -</p><p>Required Guardrails: null; nil; n.a.</p>'
+    );
+    assert.deepEqual(multiPlaceholder.forbiddenTerms, []);
+    assert.deepEqual(multiPlaceholder.requiredTerms, []);
+  });
+
+  it('deduplicates redundant synonymous required controls extracted from freeform prose', () => {
+    const html = `
+      <p>All customer PII must be encrypted at rest with AES-256-GCM encryption and maintain immutable audit log records.</p>
+    `;
+
+    const parsed = parseConfluenceRfcToDecision('RFC-103: Encryption & Immutable Audit', html);
+    assert.ok(parsed.requiredTerms.includes('aes-256-gcm'));
+    assert.ok(!parsed.requiredTerms.includes('aes-256'));
+    assert.ok(parsed.requiredTerms.includes('encrypted at rest'));
+    assert.ok(!parsed.requiredTerms.includes('encryption'));
+    assert.ok(parsed.requiredTerms.includes('immutable audit'));
+    assert.ok(!parsed.requiredTerms.includes('audit log'));
+  });
+
+  it('infers requiredControlMode ANY when freeform prose joins accepted controls with "or"', () => {
+    const anyHtml = `
+      <p>All GDPR customer data must be stored in eu-central-1 or eu-west-1 to satisfy regional residency.</p>
+    `;
+    const anyParsed = parseConfluenceRfcToDecision('RFC-104: EU Residency', anyHtml);
+    assert.ok(anyParsed.requiredTerms.includes('eu-central-1'));
+    assert.ok(anyParsed.requiredTerms.includes('eu-west-1'));
+    assert.equal(anyParsed.requiredControlMode, 'ANY');
+
+    const allHtml = `
+      <p>All customer PII must be encrypted with AES-256 and KMS before persistence.</p>
+    `;
+    const allParsed = parseConfluenceRfcToDecision('RFC-105: Mandatory KMS', allHtml);
+    assert.ok(allParsed.requiredTerms.includes('aes-256'));
+    assert.ok(allParsed.requiredTerms.includes('kms'));
+    assert.equal(allParsed.requiredControlMode, 'ALL');
+  });
 });

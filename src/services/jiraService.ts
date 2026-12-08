@@ -1,4 +1,5 @@
 import api, { route } from '@forge/api';
+import { createHash } from 'node:crypto';
 import { isValidIssueKey, isValidProjectKey } from '../storage/decisionStore';
 import { extractTextFromAdf } from './rfcParser';
 
@@ -12,6 +13,7 @@ export interface JiraIssueDetails {
   issueType: string;
   status: string;
   projectKey: string;
+  updatedAt?: string;
   assigneeAccountId?: string;
   assigneeDisplayName?: string;
   reporterAccountId?: string;
@@ -30,6 +32,7 @@ interface RawJiraIssueResponse {
     issuetype?: { name?: string };
     status?: { name?: string };
     project?: { key?: string };
+    updated?: string;
     assignee?: { accountId?: string; displayName?: string } | null;
     reporter?: { accountId?: string; displayName?: string } | null;
   };
@@ -38,6 +41,64 @@ interface RawJiraIssueResponse {
 export interface JiraUserProfile {
   accountId: string;
   displayName: string;
+}
+
+export class JiraReadUnavailable extends Error {
+  readonly status?: number;
+  readonly retryAfterSeconds?: number;
+
+  constructor(status?: number, retryAfterSeconds?: number) {
+    super('Jira did not return a work item snapshot.');
+    this.status = status;
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
+
+const EVALUATION_FIELDS = 'summary,description,labels,components,issuetype,status,project,assignee,reporter,updated';
+
+export function getIssueReviewFingerprint(
+  issue: Pick<JiraIssueDetails, 'id' | 'combinedEvaluationText'>
+): string {
+  return createHash('sha256')
+    .update(JSON.stringify([issue.id, issue.combinedEvaluationText]))
+    .digest('hex');
+}
+
+function toJiraIssueDetails(raw: RawJiraIssueResponse): JiraIssueDetails {
+  const fields = raw.fields ?? {};
+  const summary = fields.summary ?? '';
+  const descriptionText = extractTextFromAdf(fields.description);
+  const labels = Array.isArray(fields.labels) ? fields.labels : [];
+  const components = Array.isArray(fields.components)
+    ? fields.components
+        .map((component) => component.name)
+        .filter((name): name is string => typeof name === 'string' && name.length > 0)
+    : [];
+  const combinedEvaluationText = [
+    summary,
+    descriptionText,
+    labels.length > 0 ? `Labels: ${[...labels].sort().join(', ')}` : '',
+    components.length > 0 ? `Components: ${[...components].sort().join(', ')}` : '',
+  ].filter(Boolean).join('\n');
+  const updatedMillis = fields.updated ? Date.parse(fields.updated) : NaN;
+
+  return {
+    id: raw.id,
+    key: raw.key,
+    summary,
+    descriptionText,
+    labels,
+    components,
+    issueType: fields.issuetype?.name ?? 'Task',
+    status: fields.status?.name ?? 'Unknown',
+    projectKey: fields.project?.key ?? '',
+    updatedAt: Number.isFinite(updatedMillis) ? new Date(updatedMillis).toISOString() : undefined,
+    assigneeAccountId: fields.assignee?.accountId,
+    assigneeDisplayName: fields.assignee?.displayName,
+    reporterAccountId: fields.reporter?.accountId,
+    reporterDisplayName: fields.reporter?.displayName,
+    combinedEvaluationText,
+  };
 }
 
 export async function fetchJiraIssue(
@@ -53,54 +114,30 @@ export async function fetchJiraIssue(
   try {
     const client = authMode === 'app' ? api.asApp() : api.asUser();
     const res = await client.requestJira(
-      route`/rest/api/3/issue/${normalizedKey}?fields=summary,description,labels,components,issuetype,status,project,assignee,reporter`,
+      route`/rest/api/3/issue/${normalizedKey}?fields=${EVALUATION_FIELDS}`,
       { headers: { Accept: 'application/json' } }
     );
 
     if (!res.ok) {
-      const body = await res.text();
-      console.error(`[jiraService] Failed to fetch issue ${normalizedKey} (${res.status}): ${body}`);
+      console.error(`[jiraService] Failed to fetch issue ${normalizedKey} (${res.status})`);
+      if (res.status === 429 || res.status >= 500) {
+        const retryAfter = Number(res.headers.get('Retry-After'));
+        throw new JiraReadUnavailable(res.status, retryAfter > 0 ? retryAfter : undefined);
+      }
       return undefined;
     }
 
     const raw = (await res.json()) as RawJiraIssueResponse;
-    const fields = raw.fields ?? {};
-    const summary = fields.summary ?? '';
-    const descriptionText = extractTextFromAdf(fields.description);
-    const labels = Array.isArray(fields.labels) ? fields.labels : [];
-    const components = Array.isArray(fields.components)
-      ? fields.components
-          .map((c) => c.name)
-          .filter((n): n is string => typeof n === 'string' && n.length > 0)
-      : [];
-
-    const combinedEvaluationText = [
-      summary,
-      descriptionText,
-      labels.length > 0 ? `Labels: ${labels.join(', ')}` : '',
-      components.length > 0 ? `Components: ${components.join(', ')}` : '',
-    ]
-      .filter((part) => part.length > 0)
-      .join('\n');
-
-    return {
-      id: raw.id,
-      key: raw.key,
-      summary,
-      descriptionText,
-      labels,
-      components,
-      issueType: fields.issuetype?.name ?? 'Task',
-      status: fields.status?.name ?? 'Unknown',
-      projectKey: fields.project?.key ?? '',
-      assigneeAccountId: fields.assignee?.accountId,
-      assigneeDisplayName: fields.assignee?.displayName,
-      reporterAccountId: fields.reporter?.accountId,
-      reporterDisplayName: fields.reporter?.displayName,
-      combinedEvaluationText,
-    };
+    if (!raw.id || !raw.key || !raw.fields) throw new JiraReadUnavailable();
+    return toJiraIssueDetails(raw);
   } catch (error) {
-    console.error(`[jiraService] Error fetching issue ${normalizedKey}:`, error);
+    console.error(`[jiraService] Error fetching issue ${normalizedKey}`);
+    if (error instanceof JiraReadUnavailable) {
+      throw error;
+    }
+    if (authMode === 'app') {
+      throw new JiraReadUnavailable();
+    }
     return undefined;
   }
 }
@@ -123,10 +160,14 @@ export async function fetchCurrentJiraUser(): Promise<JiraUserProfile | undefine
   }
 }
 
+export interface ProjectIssueSnapshot extends JiraIssueDetails {
+  reviewFingerprint: string;
+}
+
 export async function fetchRecentProjectIssues(
   projectKey: string,
   maxResults = 15
-): Promise<Array<{ key: string; summary: string; status: string }>> {
+): Promise<ProjectIssueSnapshot[]> {
   const normalizedProject = projectKey.trim().toUpperCase();
   if (!isValidProjectKey(normalizedProject)) {
     console.error(`[jiraService] Rejected invalid projectKey for JQL: "${projectKey}"`);
@@ -140,27 +181,27 @@ export async function fetchRecentProjectIssues(
     const res = await api
       .asUser()
       .requestJira(
-        route`/rest/api/3/search/jql?jql=${jql}&maxResults=${boundedMax}&fields=summary,status`,
+        route`/rest/api/3/search/jql?jql=${jql}&maxResults=${boundedMax}&fields=${EVALUATION_FIELDS}`,
         { headers: { Accept: 'application/json' } }
       );
     if (!res.ok) {
       console.error(`[jiraService] Project issue search failed (${res.status})`);
-      return [];
+      throw new JiraReadUnavailable(res.status);
     }
-    const data = (await res.json()) as {
-      issues?: Array<{
-        key: string;
-        fields?: { summary?: string; status?: { name?: string } };
-      }>;
-    };
-    return (data.issues ?? []).map((issue) => ({
-      key: issue.key,
-      summary: issue.fields?.summary ?? '',
-      status: issue.fields?.status?.name ?? 'Unknown',
-    }));
+    const data = (await res.json()) as { issues?: RawJiraIssueResponse[] };
+    if (!Array.isArray(data.issues) || data.issues.some((raw) => !raw.id || !raw.key || !raw.fields)) {
+      throw new JiraReadUnavailable();
+    }
+    return data.issues.map((raw) => {
+      const issue = toJiraIssueDetails(raw);
+      return {
+        ...issue,
+        reviewFingerprint: getIssueReviewFingerprint(issue),
+      };
+    });
   } catch (error) {
-    console.error('[jiraService] Error searching project issues:', error);
-    return [];
+    console.error('[jiraService] Error searching project issues');
+    throw error instanceof JiraReadUnavailable ? error : new JiraReadUnavailable();
   }
 }
 

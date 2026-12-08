@@ -1,6 +1,7 @@
 export type DecisionSeverity = 'HIGH' | 'MEDIUM' | 'LOW';
 
 export type DecisionStatus = 'ACTIVE' | 'SUPERSEDED';
+export type RequiredControlMode = 'ALL' | 'ANY';
 
 export type DecisionDomain =
   | 'SECURITY'
@@ -22,14 +23,18 @@ export interface DecisionRecord {
   forbiddenTerms: string[];
   /** Guardrail terms expected when a ticket touches this decision's topic scope. */
   requiredTerms: string[];
+  requiredControlMode?: RequiredControlMode;
   domain: DecisionDomain;
   severity: DecisionSeverity;
   status: DecisionStatus;
-  ownerAccountId: string;
+  ownerAccountId?: string;
   ownerDisplayName?: string;
+  registeredByAccountId?: string;
   confluencePageId?: string;
   confluencePageTitle?: string;
   confluenceUrl?: string;
+  confluencePageVersion?: number;
+  replacesDecisionId?: string;
   supersededByDecisionId?: string;
   createdAt: string;
   updatedAt: string;
@@ -41,11 +46,14 @@ export interface CreateDecisionInput {
   keywords: string[];
   forbiddenTerms?: string[];
   requiredTerms?: string[];
+  requiredControlMode?: RequiredControlMode;
   domain: DecisionDomain;
   severity: DecisionSeverity;
-  ownerAccountId: string;
+  ownerAccountId?: string;
   ownerDisplayName?: string;
+  registeredByAccountId?: string;
   confluencePageId?: string;
   confluencePageTitle?: string;
   confluenceUrl?: string;
+  confluencePageVersion?: number;
 }

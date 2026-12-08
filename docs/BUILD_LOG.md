@@ -2,7 +2,30 @@
 
 This log documents every major engineering decision, security verification, implementation milestone, audit remediation, and the exact short list of user-required deployment steps so you can review the full build history at a glance.
 
+## Hackathon hardening pass
+
+- Scan outcomes now distinguish absent policies, unavailable checks, findings that need review, applicable exceptions, and a check with no drift signals. A single policy can return several findings with exact evidence. A Confluence policy can require every term or accept any one of its listed controls.
+- Portal reads verify Jira project and issue visibility and the caller's access to source pages. Policy administration and exception review are checked in the backend. Exceptions expire after 14 days and apply to the evaluated issue content and policy revision.
+- Policy and exception changes use conditional Forge transactions with their audit events. The active policy index and current exception lookups use point reads. Trigger snapshots carry the policy registry version and Jira revision, and temporary errors request a Forge retry.
+- Confluence import previews the parsed controls, shows the source version, and supports activation of a new version. Teamwork Graph resolves ownership for pages cited by the actual findings. Shared scans store no personal Graph data.
+- The manifest declares Jira as primary and Confluence as optional. External MCP exposes read-only policy listing and advisory checks. The Rovo agent also supports authorized registration and exception requests.
+
+| Check | Result |
+| --- | --- |
+| `npm run typecheck` | Passed |
+| `npm test` | 32 passed, including the judge scenario, exact Graph ownership attribution, and simulated concurrent governance writes |
+| `npm run lint` | Passed with zero errors and the upcoming Rovo metadata warning |
+| Forge 16.1.0 local validator and bundler on Node 22.23.4 | Manifest passed. Seven backend functions and both Jira UI Kit resources bundled. |
+| `git diff --check` | Passed |
+| `npm audit --omit=dev` | Two moderate and eight high advisories in inherited dependency trees. The prescribed Forge UI dependency downgrades are outside this change. |
+
+The existing development app was registered and deployed before this pass. Its separate Jira and Confluence installations were confirmed with a read-only CLI listing. The updated working tree has no cloud deployment yet. Plan the [compatibility migration](https://developer.atlassian.com/platform/forge/migrating-a-forge-app-to-support-multiple-atlassian-apps/) before touching the legacy standalone Confluence installation. Then follow the [judge setup guide](JUDGE_SETUP_GUIDE.md) for live verification and distribution.
+
+Forge has announced that enforcement of `app.rovo` metadata begins January 5, 2027. The released manifest validator bundled with CLI 16.1.0 still rejects the field as unknown. The submitted manifest currently uses the schema accepted by the released tooling. Recheck support before the judging period and add the metadata once the release accepts it. [Atlassian changelog](https://developer.atlassian.com/changelog/?rl_entry=dab417a114a8)
+
 ---
+
+## Previous release history
 
 ## 1. Environment, Security & Package Audit (Phase 1)
 
@@ -54,9 +77,9 @@ This log documents every major engineering decision, security verification, impl
   - `issuePanel.tsx` — Controlled selects, `CONFLICT` / `EXCEPTION PENDING` / `EXCEPTION APPROVED` / `ALIGNED` badges, `<User>` owner chips, Teamwork Graph tags, `<HelperMessage>` validation, and dismissible status banners.
   - `projectPage.tsx` — 5-tab Governance Control Center (**Registry**, **Import Confluence RFC**, **Issue Drift Monitor**, **Exceptions & Audit Log**, **Pre-PR Drift Simulator & MCP**) + KPI strip and live Teamwork Graph Insights card.
 - **Live Workspace Seeding (`scripts/seedDemoData.ts`):**
-  - Executed `npm run seed` against your configured Atlassian dev site (`.env.local`):
-    - **Confluence Space `SD` (`id=98327`):** Created RFC-001 (`425986` — PII/Analytics), RFC-002 (`426009` — HIPAA PHI), RFC-003 (`458754` — PCI-DSS Tokenization).
-    - **Jira Project `GFG` (`id=10001`):** Created `GFG-1` (Conflict: Mixpanel PII), `GFG-2` (Conflict: PHI without AES-256 + Datadog logs), `GFG-3` (Aligned: Stripe Vault PCI-DSS).
+  - Executed `npm run seed` against the configured Atlassian dev site (`.env.local`):
+    - **Confluence Space (`<SPACE_KEY>`):** Created RFC-001 (PII/Analytics), RFC-002 (HIPAA PHI), and RFC-003 (PCI-DSS Tokenization).
+    - **Jira Project (`<PROJECT_KEY>`):** Created 3 demo issues — 2 conflicting (Mixpanel PII; PHI without AES-256 + Datadog logs) and 1 aligned (Stripe Vault PCI-DSS).
 - **Documentation:** Created [`README.md`](../README.md) and [`docs/JUDGE_SETUP_GUIDE.md`](./JUDGE_SETUP_GUIDE.md).
 
 ---
@@ -73,7 +96,7 @@ Two independent subagent reviews (Security & Forge Platform Auditor + Product UX
 
 ---
 
-## 5. Verification Results (Latest Run)
+## 5. Verification Results for the Previous Release
 
 | Check | Command | Result |
 |---|---|---|
@@ -90,15 +113,38 @@ Two independent subagent reviews (Security & Forge Platform Auditor + Product UX
 
 ---
 
-## 6. Deployment Status & Remaining Manual UI Steps
+## 6. Original Deployment Checklist
 
-- [x] **Step 1 — Developer Space & App Registration:** Completed (`Developer Space: Gour_Space`, real `app.id` written to `manifest.yml`).
+- [x] **Step 1 — Developer Space & App Registration:** Completed (registered in Atlassian Developer Space, `app.id` written to `manifest.yml`).
 - [x] **Step 2 — Lint & Deploy to Development:** Completed (`Runs on Atlassian` eligible).
 - [x] **Step 3 — Install into Jira & Confluence:** Completed on your dev site.
 - [ ] **Step 4 — Enable External MCP in Atlassian Admin (for Claude Code / Cursor demo):**
   - Open **Atlassian Administration (`admin.atlassian.com`) → Apps → Sites → `<YOUR_SITE>.atlassian.net` → Connected apps → DecisionTrace** and enable **External MCP access**.
   - Endpoint URL: `https://mcp.atlassian.com/forge/<APP_UUID>` (where `<APP_UUID>` is the UUID at the bottom of `manifest.yml` after `ari:cloud:ecosystem::app/`).
 - [ ] **Step 5 — Live Smoke Test in Jira & Rovo:**
-  - Open Jira project `GFG` → **DecisionTrace Registry** → **Import Confluence RFC** (`SD`) → register pages `425986`, `426009`, `458754` → scan `GFG-1`, `GFG-2`, `GFG-3` (verify `GFG-1` & `GFG-2` show **CONFLICT**, `GFG-3` shows **ALIGNED**).
+  - Open Jira project `<PROJECT_KEY>` → **DecisionTrace Registry** → **Confluence import** (`<SPACE_KEY>`) → activate seeded RFC-001, RFC-002, and RFC-003 pages → scan the seeded demo issues (verify the 2 conflicting issues show **Needs review** and the 1 compliant issue shows **No drift found**).
 - [ ] **Step 6 — Deploy Production & Enable Public App Sharing (Before Devpost Submission):**
   - Run `forge deploy -e production` and toggle **App Sharing** in Atlassian Developer Console (`https://developer.atlassian.com/console/myapps/`) to generate the public judge installation link required for Codegeist 2026.
+
+---
+
+## 7. Phase 5 — Multi-Agent Technical Review & Championship Polish
+
+Following an independent 3-reviewer audit (Forge Platform & Storage Reliability, Rule Engine & NLP Accuracy, and Product UX / Judge Experience), all high-priority findings were remediated and verified across the codebase:
+
+### Key Fixes & Architectural Upgrades
+1. **Atomic KVS Storage & Batch Reads (`src/storage/decisionStore.ts`):**
+   - Fixed empty-registry `saveScanResult` transactions to initialize `governance-state` (`registry`) via conditional `.set(..., notExists())` instead of `.check(..., notExists())`, preventing first-scan failures before any policy is activated.
+   - Added atomic requester-only `withdrawException` CAS (`PENDING → WITHDRAWN`) with dual-indexed `EXCEPTION_WITHDRAWN` audit writes so solo judges and engineers can cancel pending requests immediately while preserving strict Separation of Duties.
+   - Added `listScanResultsForIssues` using chunked `kvs.batchGet` (25 keys/chunk) for fast project dashboard hydration.
+2. **2-Hop Teamwork Graph Accountability (`src/services/teamworkGraphService.ts`, `manifest.yml`):**
+   - Upgraded Teamwork Graph enrichment to traverse **Hop 1** (`confluencePageOwners` + `confluencePageContributors`) → **Hop 2** (`atlassianUserInTeams`) using named GraphQL operations (`decisionTrace_pageOwners`, `decisionTrace_pageContributors`, `decisionTrace_userTeams`) under 9 minimal scopes.
+   - Hardened Preview GraphQL parsing so partial responses with `node: null` and non-empty `errors` still surface valid owners/teams cleanly, with `source: 'TEAMWORK_GRAPH'` and strict per-page isolation across findings.
+3. **Rule Engine & RFC Parser Precision (`src/services/decisionEngine.ts`, `src/services/rfcParser.ts`, `src/services/policyWorkflow.ts`):**
+   - Added contraction & negative-verb bypass detection (`"won't use AES-256"`, `"will not enable KMS"`, `"don't sign BAA"`), past-tense remediation suppression (`"Replaced Mixpanel with internal Snowplow"`), out-of-scope ambiguous generic term gating (`segment`, `plaintext`), `ANY`-mode bypass enforcement when `!touchesScope`, multi-finding `reason` aggregation, and immediate `WITHDRAWN` exception invalidation.
+   - Added placeholder filtering (`None`, `N/A`, `TBD`), freeform near-synonym deduplication (`aes-256-gcm` vs `aes-256`, `encrypted at rest` vs `encryption`, `immutable audit` vs `audit log`), freeform `"or"` → `requiredControlMode: 'ANY'` inference, and explicit empty `keywords` clearing in `applyPolicyFields`.
+4. **Automated Test Suite, Demo Seed & Championship Docs:**
+   - Expanded Node 22 native test coverage across 6 suites (`tests/decisionEngine.test.ts`, `tests/rfcParser.test.ts`, `tests/judgeWorkflow.test.ts`, `tests/governanceStore.test.ts`, `tests/e2eScenario.test.ts`, and new `tests/workflowsAndActions.test.ts`) to **53 deterministic tests**.
+   - Aligned `scripts/seedDemoData.ts` RFC-001 (`external event collector`, `mixpanel`, `pseudonymization`, `kms`) while preserving RFC-002 (HealthTech HIPAA PHI) and RFC-003 (FinTech PCI-DSS Stripe Vault).
+   - Updated `README.md` and `docs/JUDGE_SETUP_GUIDE.md` with exact UI labels, solo-judge Separation of Duties / **Withdraw request** flow, 2-hop Teamwork Graph verification callout, Rovo Chat prompts, and Zero-Trust Read-Only MCP (`rovo:mcp`) setup.
+

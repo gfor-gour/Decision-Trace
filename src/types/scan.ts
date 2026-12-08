@@ -1,15 +1,23 @@
 import type { DecisionDomain, DecisionSeverity } from './decision';
 import type { TeamworkGraphSummary } from './graph';
 
-export type ScanStatus = 'ALIGNED' | 'CONFLICT' | 'EXCEPTION' | 'UNSCANNED';
+export type ScanStatus = 'ALIGNED' | 'CONFLICT' | 'EXCEPTION' | 'NO_POLICIES' | 'UNSCANNED';
 
 export type ConflictMatchType =
   | 'FORBIDDEN_PATTERN'
   | 'NEGATED_GUARDRAIL'
   | 'MISSING_REQUIRED_GUARDRAIL';
 
+export interface ConflictFinding {
+  matchType: ConflictMatchType;
+  terms: string[];
+  evidence: string[];
+  reason: string;
+}
+
 export interface MatchedDecision {
   decisionId: string;
+  decisionRevision?: string;
   decisionTitle: string;
   domain: DecisionDomain;
   severity: DecisionSeverity;
@@ -19,20 +27,26 @@ export interface MatchedDecision {
   matchedForbiddenTerms: string[];
   missingRequiredTerms: string[];
   reason: string;
+  findings?: ConflictFinding[];
   confluenceUrl?: string;
   confluencePageId?: string;
-  ownerAccountId: string;
+  ownerAccountId?: string;
   ownerDisplayName?: string;
+  ownerTeamNames?: string[];
+  contributorNames?: string[];
   graphProvenance?: string;
 }
 
-export type ExceptionStatus = 'PENDING' | 'APPROVED' | 'REJECTED';
+export type ExceptionStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'WITHDRAWN';
 
 export interface ExceptionRecord {
   id: string;
   issueKey: string;
   decisionId: string;
   decisionTitle: string;
+  decisionRevision?: string;
+  reviewFingerprint?: string;
+  expiresAt?: string;
   status: ExceptionStatus;
   requestedByAccountId: string;
   requestedByDisplayName?: string;
@@ -40,6 +54,7 @@ export interface ExceptionRecord {
   createdAt: string;
   resolvedAt?: string;
   resolvedByAccountId?: string;
+  resolvedByDisplayName?: string;
   selfApproved?: boolean;
 }
 
@@ -49,6 +64,10 @@ export type ExceptionCoverageState = 'NONE' | 'PENDING' | 'APPROVED';
 
 export interface ScanResult {
   issueKey: string;
+  issueId?: string;
+  issueUpdatedAt?: string;
+  registryVersion?: string;
+  reviewFingerprint?: string;
   issueSummary?: string;
   status: ScanStatus;
   exceptionState?: ExceptionCoverageState;

@@ -1,132 +1,110 @@
 import Resolver from '@forge/resolver';
-import { fetchConfluencePageById } from '../services/confluenceService';
-import { recomputeScanStatus } from '../services/decisionEngine';
-import { fetchCurrentJiraUser, postJiraAuditComment } from '../services/jiraService';
+import { isApplicableException } from '../services/decisionEngine';
 import {
-  normalizeDomain,
-  normalizeSeverity,
-  parseConfluenceRfcToDecision,
-} from '../services/rfcParser';
+  acknowledgeIssueFinding,
+  requestExceptionForIssue,
+  requireVisibleIssue,
+  reviewExceptionForIssue,
+  withdrawExceptionForIssue,
+} from '../services/exceptionWorkflow';
+import {
+  canManagePolicies,
+  canReviewException,
+  canWithdrawException,
+  governanceErrorMessage,
+  listVisibleDecisions,
+  requireJiraUser,
+} from '../services/governanceAuthorization';
+import { JiraReadUnavailable } from '../services/jiraService';
+import { registerPolicy } from '../services/policyWorkflow';
 import { scanJiraIssueForDrift } from '../services/scanOrchestrator';
 import {
-  appendAuditEvent,
-  createDecision,
-  createException,
-  findActiveExceptionForIssueDecision,
-  findDecisionByConfluencePageId,
-  getDecision,
-  getRegistryVersion,
-  getScanResult,
-  isValidConfluencePageId,
   isValidEntityId,
   isValidIssueKey,
   listAuditEventsForIssue,
-  listDecisions,
-  listExceptionsForIssue,
-  resolveException,
   sanitizeBoundedText,
 } from '../storage/decisionStore';
-import type { AuditEvent, DecisionRecord, ScanResult } from '../types';
+import type { AuditEvent, ScanResult } from '../types';
 
 interface ResolverContext {
   cloudId?: string;
-  accountId?: string;
   installContext?: string;
-  extension?: {
-    issue?: {
-      key?: string;
-      id?: string;
-    };
-    project?: {
-      key?: string;
-    };
-  };
+  extension?: { issue?: { key?: string } };
 }
 
-interface IssueGovernancePayload {
+export interface IssueGovernancePayload {
   ok: boolean;
   issueKey: string;
   scan?: ScanResult;
   activeDecisionCount: number;
   recentIssueAudit: AuditEvent[];
   currentUser?: { accountId: string; displayName: string };
+  viewerAccountId?: string;
+  canManagePolicies?: boolean;
+  canResolveExceptionIds?: string[];
+  withdrawableExceptionIds?: string[];
   error?: string;
 }
 
 const resolver = new Resolver();
 
-/**
- * Always prefer authoritative Forge context issue key to prevent cross-issue payload spoofing.
- */
-function extractIssueKey(context: ResolverContext, payloadIssueKey?: string): string | undefined {
-  const authoritative = context.extension?.issue?.key?.trim().toUpperCase();
-  if (authoritative && isValidIssueKey(authoritative)) {
-    return authoritative;
-  }
-  const fallback = payloadIssueKey?.trim().toUpperCase();
-  return fallback && isValidIssueKey(fallback) ? fallback : undefined;
+function currentIssueKey(context: ResolverContext): string | undefined {
+  const key = context.extension?.issue?.key;
+  return isValidIssueKey(key) ? key.trim().toUpperCase() : undefined;
 }
 
-function splitCsv(raw?: string): string[] {
-  if (!raw) return [];
-  return raw
-    .split(/[,;|]/)
-    .map((s) => s.trim().toLowerCase().slice(0, 80))
-    .filter((s) => s.length >= 2)
-    .slice(0, 30);
-}
-
-resolver.define('getIssueGovernanceState', async (req): Promise<IssueGovernancePayload> => {
-  const ctx = (req.context ?? {}) as ResolverContext;
-  const payload = (req.payload ?? {}) as { issueKey?: string; forceRescan?: boolean };
-  const issueKey = extractIssueKey(ctx, payload.issueKey);
-
-  if (!issueKey) {
-    return {
-      ok: false,
-      issueKey: '',
-      activeDecisionCount: 0,
-      recentIssueAudit: [],
-      error: 'Unable to determine current Jira issue key from Forge context.',
-    };
-  }
+async function loadIssueGovernanceState(ctx: ResolverContext): Promise<IssueGovernancePayload> {
+  const issueKey = currentIssueKey(ctx);
+  const failure: IssueGovernancePayload = {
+    ok: false,
+    issueKey: issueKey ?? '',
+    activeDecisionCount: 0,
+    recentIssueAudit: [],
+  };
+  if (!issueKey) return { ...failure, error: 'Open DecisionTrace from a Jira issue to run a check.' };
 
   try {
-    const [currentUser, activeDecisions, cachedScan, registryVersion] = await Promise.all([
-      fetchCurrentJiraUser(),
-      listDecisions(false),
-      getScanResult(issueKey),
-      getRegistryVersion(),
+    const [currentUser, decisions, administrator] = await Promise.all([
+      requireJiraUser(),
+      listVisibleDecisions(true),
+      canManagePolicies(),
     ]);
-
-    const actorAccountId = currentUser?.accountId ?? ctx.accountId ?? 'unknown-user';
-    const isStale = !cachedScan || cachedScan.scannedAt < registryVersion;
-    let scan = cachedScan;
-
-    if (!scan || payload.forceRescan || isStale) {
-      scan = await scanJiraIssueForDrift({
-        issueKey,
-        triggeredBy: 'USER_PANEL',
-        actorAccountId,
-        actorDisplayName: currentUser?.displayName,
-        cloudId: ctx.cloudId,
-        installContext: ctx.installContext,
-        authMode: 'user',
-        preloadedDecisions: activeDecisions,
-      });
-    } else {
-      const latestExceptions = await listExceptionsForIssue(issueKey);
-      const recomputed = recomputeScanStatus(scan.matchedDecisions, latestExceptions);
-      scan = {
-        ...scan,
-        status: recomputed.status,
-        exceptionState: recomputed.exceptionState,
-        activeExceptionIds: recomputed.activeExceptionIds,
-        exceptions: latestExceptions,
-      };
+    const activeDecisions = decisions.filter((decision) => decision.status === 'ACTIVE');
+    const scan = await scanJiraIssueForDrift({
+      issueKey,
+      triggeredBy: 'USER_PANEL',
+      actorAccountId: currentUser.accountId,
+      actorDisplayName: currentUser.displayName,
+      cloudId: ctx.cloudId,
+      installContext: ctx.installContext,
+      authMode: 'user',
+      preloadedDecisions: activeDecisions,
+    });
+    if (!scan || scan.issueKey !== issueKey) {
+      return { ...failure, error: 'DecisionTrace could not verify your access to this Jira issue.' };
     }
 
-    const recentIssueAudit = await listAuditEventsForIssue(issueKey, 12);
+    const visibleDecisions = new Map(decisions.map((decision) => [decision.id, decision]));
+    const findings = new Map(scan.matchedDecisions.map((match) => [match.decisionId, match]));
+    const recentIssueAudit = (await listAuditEventsForIssue(issueKey, 30))
+      .filter((event) => event.decisionId && visibleDecisions.has(event.decisionId))
+      .slice(0, 12);
+    const canResolveExceptionIds = scan.exceptions.filter((exception) => {
+      const finding = findings.get(exception.decisionId);
+      return Boolean(
+        finding &&
+        canReviewException(exception, visibleDecisions.get(exception.decisionId), currentUser.accountId, administrator) &&
+        isApplicableException(exception, finding, { issueKey, reviewFingerprint: scan.reviewFingerprint })
+      );
+    }).map((exception) => exception.id);
+    const withdrawableExceptionIds = scan.exceptions.filter((exception) => {
+      const finding = findings.get(exception.decisionId);
+      return Boolean(
+        finding &&
+        canWithdrawException(exception, visibleDecisions.get(exception.decisionId), currentUser.accountId) &&
+        isApplicableException(exception, finding, { issueKey, reviewFingerprint: scan.reviewFingerprint })
+      );
+    }).map((exception) => exception.id);
 
     return {
       ok: true,
@@ -135,375 +113,137 @@ resolver.define('getIssueGovernanceState', async (req): Promise<IssueGovernanceP
       activeDecisionCount: activeDecisions.length,
       recentIssueAudit,
       currentUser,
+      viewerAccountId: currentUser.accountId,
+      canManagePolicies: administrator,
+      canResolveExceptionIds,
+      withdrawableExceptionIds,
     };
   } catch (error) {
-    console.error(`[issuePanelResolver] getIssueGovernanceState error for ${issueKey}:`, error);
+    console.error('[issuePanelResolver] getIssueGovernanceState failed', error);
+    if (error instanceof JiraReadUnavailable) {
+      return {
+        ...failure,
+        error: 'UNAVAILABLE: Jira issue details are temporarily unavailable. Please retry in a moment.',
+      };
+    }
     return {
-      ok: false,
-      issueKey,
-      activeDecisionCount: 0,
-      recentIssueAudit: [],
-      error: 'Failed to load DecisionTrace governance state. Please click Re-Scan Context.',
+      ...failure,
+      error: governanceErrorMessage(error, 'DecisionTrace could not complete this check. Try again.'),
     };
   }
+}
+
+resolver.define('getIssueGovernanceState', async (req): Promise<IssueGovernancePayload> => {
+  return loadIssueGovernanceState(req.context as ResolverContext);
 });
 
 resolver.define('requestException', async (req) => {
-  const ctx = (req.context ?? {}) as ResolverContext;
-  const payload = (req.payload ?? {}) as {
-    issueKey?: string;
-    decisionId?: string;
-    justification?: string;
-  };
-
-  const issueKey = extractIssueKey(ctx, payload.issueKey);
-  const decisionId = payload.decisionId?.trim();
+  const issueKey = currentIssueKey(req.context as ResolverContext);
+  const payload = (req.payload ?? {}) as { decisionId?: string; justification?: string };
+  const decisionId = sanitizeBoundedText(payload.decisionId, 80);
   const justification = sanitizeBoundedText(payload.justification, 2000);
-
   if (!issueKey || !isValidEntityId(decisionId) || justification.length < 10) {
-    return {
-      ok: false,
-      error: 'Please provide a clear exception justification (at least 10 characters).',
-    };
+    return { ok: false, error: 'Select a policy finding and provide a justification of at least 10 characters.' };
   }
 
   try {
-    const [decision, existingExc, currentUser] = await Promise.all([
-      getDecision(decisionId),
-      findActiveExceptionForIssueDecision(issueKey, decisionId),
-      fetchCurrentJiraUser(),
-    ]);
-
-    if (!decision) {
-      return { ok: false, error: `Decision "${decisionId}" not found.` };
-    }
-    if (decision.status !== 'ACTIVE') {
-      return { ok: false, error: `Decision "${decision.title}" is already ${decision.status}.` };
-    }
-    if (existingExc) {
-      return {
-        ok: false,
-        error: `An active (${existingExc.status}) exception already exists on ${issueKey} for "${decision.title}".`,
-      };
-    }
-
-    const actorAccountId = currentUser?.accountId ?? ctx.accountId ?? 'unknown-user';
-    const actorDisplayName = currentUser?.displayName ?? 'Atlassian User';
-
-    const exception = await createException({
-      issueKey,
-      decisionId: decision.id,
-      decisionTitle: decision.title,
-      requestedByAccountId: actorAccountId,
-      requestedByDisplayName: actorDisplayName,
-      justification,
-    });
-
-    await appendAuditEvent({
-      eventType: 'EXCEPTION_REQUESTED',
-      issueKey,
-      decisionId: decision.id,
-      decisionTitle: decision.title,
-      actorAccountId,
-      actorDisplayName,
-      justification,
-      metadata: { exceptionId: exception.id },
-    });
-
-    const scan = await scanJiraIssueForDrift({
-      issueKey,
-      triggeredBy: 'USER_PANEL',
-      actorAccountId,
-      actorDisplayName,
-      cloudId: ctx.cloudId,
-      installContext: ctx.installContext,
-      authMode: 'user',
-    });
-
-    const commentPosted = await postJiraAuditComment(
-      issueKey,
-      `Exception Requested for "${decision.title}"`,
-      `Requested by ${actorDisplayName}. Justification: ${justification}`
-    );
-
+    const outcome = await requestExceptionForIssue({ issueKey, decisionId, justification });
     return {
       ok: true,
-      exception,
-      scan,
-      commentPosted,
-      message: commentPosted
-        ? `Exception logged and recorded in Jira comments for "${decision.title}".`
-        : `Exception logged in DecisionTrace audit trail (Jira comment could not be posted).`,
+      ...outcome,
+      message: outcome.created ? 'Exception request recorded.' : 'A review already exists for this policy and issue revision.',
     };
   } catch (error) {
-    console.error('[issuePanelResolver] requestException error:', error);
-    return { ok: false, error: 'Failed to submit exception request.' };
+    console.error('[issuePanelResolver] requestException failed', error);
+    return { ok: false, error: governanceErrorMessage(error, 'Failed to submit the exception request.') };
   }
 });
 
 resolver.define('resolveException', async (req) => {
-  const ctx = (req.context ?? {}) as ResolverContext;
-  const payload = (req.payload ?? {}) as {
-    issueKey?: string;
-    exceptionId?: string;
-    resolution?: string;
-  };
-
-  const issueKey = extractIssueKey(ctx, payload.issueKey);
-  const resolution = payload.resolution;
-  if (
-    !issueKey ||
-    !isValidEntityId(payload.exceptionId) ||
-    (resolution !== 'APPROVED' && resolution !== 'REJECTED')
-  ) {
-    return { ok: false, error: 'Invalid exception resolution parameters.' };
+  const issueKey = currentIssueKey(req.context as ResolverContext);
+  const { exceptionId, resolution } = (req.payload ?? {}) as { exceptionId?: string; resolution?: string };
+  if (!issueKey || !isValidEntityId(exceptionId) || (resolution !== 'APPROVED' && resolution !== 'REJECTED')) {
+    return { ok: false, error: 'Select a valid exception and review outcome.' };
   }
 
   try {
-    const currentUser = await fetchCurrentJiraUser();
-    const actorAccountId = currentUser?.accountId ?? ctx.accountId ?? 'unknown-user';
-    const actorDisplayName = currentUser?.displayName ?? 'Atlassian User';
-
-    const { record: updated, alreadyResolved } = await resolveException(
-      issueKey,
-      payload.exceptionId,
-      resolution,
-      actorAccountId
-    );
-    if (!updated) {
-      return { ok: false, error: 'Exception record not found.' };
-    }
-    if (alreadyResolved) {
-      return {
-        ok: false,
-        error: `Exception is already ${updated.status} and cannot be re-resolved.`,
-      };
-    }
-
-    await appendAuditEvent({
-      eventType: resolution === 'APPROVED' ? 'EXCEPTION_APPROVED' : 'EXCEPTION_REJECTED',
-      issueKey,
-      decisionId: updated.decisionId,
-      decisionTitle: updated.decisionTitle,
-      actorAccountId,
-      actorDisplayName,
-      metadata: {
-        exceptionId: updated.id,
-        selfApproved: Boolean(updated.selfApproved),
-      },
-    });
-
-    const scan = await scanJiraIssueForDrift({
-      issueKey,
-      triggeredBy: 'USER_PANEL',
-      actorAccountId,
-      actorDisplayName,
-      cloudId: ctx.cloudId,
-      installContext: ctx.installContext,
-      authMode: 'user',
-    });
-
-    const commentPosted = await postJiraAuditComment(
-      issueKey,
-      `Exception ${resolution} for "${updated.decisionTitle}"`,
-      `Resolved by ${actorDisplayName}${
-        updated.selfApproved ? ' (self-approval recorded in audit log)' : ''
-      }. Original justification: ${updated.justification}`
-    );
-
-    return { ok: true, exception: updated, scan, commentPosted };
+    return { ok: true, ...await reviewExceptionForIssue({ issueKey, exceptionId, resolution }) };
   } catch (error) {
-    console.error('[issuePanelResolver] resolveException error:', error);
-    return { ok: false, error: 'Failed to resolve exception.' };
+    console.error('[issuePanelResolver] resolveException failed', error);
+    return { ok: false, error: governanceErrorMessage(error, 'Failed to resolve the exception.') };
+  }
+});
+
+resolver.define('withdrawException', async (req) => {
+  const ctx = req.context as ResolverContext;
+  const issueKey = currentIssueKey(ctx);
+  const { exceptionId } = (req.payload ?? {}) as { exceptionId?: string };
+  if (!issueKey || !isValidEntityId(exceptionId)) {
+    return { ok: false, error: 'Select a valid pending exception to withdraw.' };
+  }
+
+  try {
+    const outcome = await withdrawExceptionForIssue({ issueKey, exceptionId });
+    return {
+      ok: true,
+      ...outcome,
+      message: 'Exception request withdrawn.',
+    };
+  } catch (error) {
+    console.error('[issuePanelResolver] withdrawException failed', error);
+    return { ok: false, error: governanceErrorMessage(error, 'Failed to withdraw the exception.') };
   }
 });
 
 resolver.define('acknowledgeAndEnforce', async (req) => {
-  const ctx = (req.context ?? {}) as ResolverContext;
-  const payload = (req.payload ?? {}) as {
-    issueKey?: string;
-    decisionId?: string;
-    note?: string;
-  };
-
-  const issueKey = extractIssueKey(ctx, payload.issueKey);
-  if (!issueKey || !isValidEntityId(payload.decisionId)) {
-    return { ok: false, error: 'Invalid issueKey or decisionId.' };
+  const issueKey = currentIssueKey(req.context as ResolverContext);
+  const { decisionId, note } = (req.payload ?? {}) as { decisionId?: string; note?: string };
+  if (!issueKey || !isValidEntityId(decisionId)) {
+    return { ok: false, error: 'Select a finding for this Jira issue.' };
   }
 
   try {
-    const [decision, currentUser] = await Promise.all([
-      getDecision(payload.decisionId),
-      fetchCurrentJiraUser(),
-    ]);
-
-    if (!decision) {
-      return { ok: false, error: 'Decision not found.' };
-    }
-
-    const actorAccountId = currentUser?.accountId ?? ctx.accountId ?? 'unknown-user';
-    const actorDisplayName = currentUser?.displayName ?? 'Atlassian User';
-    const note =
-      sanitizeBoundedText(payload.note, 1000) ||
-      `Acknowledged conflict with "${decision.title}" and committed to enforce compliance requirements before implementation.`;
-
-    await appendAuditEvent({
-      eventType: 'DECISION_ENFORCED',
-      issueKey,
-      decisionId: decision.id,
-      decisionTitle: decision.title,
-      actorAccountId,
-      actorDisplayName,
-      justification: note,
-    });
-
-    const commentPosted = await postJiraAuditComment(
-      issueKey,
-      `Policy Enforced: "${decision.title}"`,
-      `${actorDisplayName} acknowledged this compliance requirement: ${note}`
-    );
-
     return {
       ok: true,
-      commentPosted,
-      message: commentPosted
-        ? `Recorded enforcement acknowledgment for "${decision.title}" and posted Jira audit comment.`
-        : `Recorded enforcement acknowledgment for "${decision.title}" in audit log (Jira comment could not be posted).`,
+      ...await acknowledgeIssueFinding({ issueKey, decisionId, note: sanitizeBoundedText(note, 1000) }),
+      message: 'The finding acknowledgment was recorded in DecisionTrace.',
     };
   } catch (error) {
-    console.error('[issuePanelResolver] acknowledgeAndEnforce error:', error);
-    return { ok: false, error: 'Failed to record enforcement acknowledgment.' };
+    console.error('[issuePanelResolver] acknowledgeAndEnforce failed', error);
+    return { ok: false, error: governanceErrorMessage(error, 'Failed to record the acknowledgment.') };
   }
 });
 
 resolver.define('registerQuickDecision', async (req) => {
-  const ctx = (req.context ?? {}) as ResolverContext;
+  const issueKey = currentIssueKey(req.context as ResolverContext);
+  if (!issueKey) return { ok: false, error: 'Open DecisionTrace from a Jira issue first.' };
   const payload = (req.payload ?? {}) as {
-    issueKey?: string;
     confluencePageId?: string;
     title?: string;
     constraintSummary?: string;
     keywords?: string;
     forbiddenTerms?: string;
     requiredTerms?: string;
+    requiredControlMode?: string;
     domain?: string;
     severity?: string;
   };
 
-  const issueKey = extractIssueKey(ctx, payload.issueKey);
-
   try {
-    const currentUser = await fetchCurrentJiraUser();
-    const actorAccountId = currentUser?.accountId ?? ctx.accountId ?? 'unknown-user';
-    const actorDisplayName = currentUser?.displayName ?? 'Atlassian User';
-
-    let decision: DecisionRecord;
-
-    if (payload.confluencePageId && payload.confluencePageId.trim().length > 0) {
-      const requestedPageId = payload.confluencePageId.trim();
-      if (!isValidConfluencePageId(requestedPageId)) {
-        return { ok: false, error: 'Confluence Page ID must be numeric (e.g. 425986).' };
-      }
-
-      const existing = await findDecisionByConfluencePageId(requestedPageId);
-      if (existing) {
-        return {
-          ok: false,
-          error: `Confluence page ${requestedPageId} is already registered as ACTIVE decision "${existing.title}".`,
-        };
-      }
-
-      const page = await fetchConfluencePageById(requestedPageId, 'user');
-      if (!page) {
-        return {
-          ok: false,
-          error: `Confluence page ID "${requestedPageId}" could not be fetched.`,
-        };
-      }
-
-      const parsed = parseConfluenceRfcToDecision(page.title, page.storageHtml);
-      const overrideDomain = payload.domain?.trim() && payload.domain !== 'AUTO';
-      const overrideSeverity = payload.severity?.trim() && payload.severity !== 'AUTO';
-
-      decision = await createDecision({
-        title: sanitizeBoundedText(payload.title, 200) || parsed.title,
-        constraintSummary:
-          sanitizeBoundedText(payload.constraintSummary, 1000) || parsed.constraintSummary,
-        keywords: splitCsv(payload.keywords).length > 0 ? splitCsv(payload.keywords) : parsed.keywords,
-        forbiddenTerms:
-          splitCsv(payload.forbiddenTerms).length > 0
-            ? splitCsv(payload.forbiddenTerms)
-            : parsed.forbiddenTerms,
-        requiredTerms:
-          splitCsv(payload.requiredTerms).length > 0
-            ? splitCsv(payload.requiredTerms)
-            : parsed.requiredTerms,
-        domain: overrideDomain ? normalizeDomain(payload.domain) : parsed.domain,
-        severity: overrideSeverity ? normalizeSeverity(payload.severity) : parsed.severity,
-        ownerAccountId: actorAccountId,
-        ownerDisplayName: actorDisplayName,
-        confluencePageId: page.id,
-        confluencePageTitle: page.title,
-        confluenceUrl: page.webUrl,
-      });
-    } else {
-      const title = sanitizeBoundedText(payload.title, 200);
-      const summary = sanitizeBoundedText(payload.constraintSummary, 1000);
-      if (!title || !summary) {
-        return {
-          ok: false,
-          error: 'Provide a Confluence Page ID or both Decision Title and Constraint Summary.',
-        };
-      }
-      const parsed = parseConfluenceRfcToDecision(title, summary);
-      const overrideDomain = payload.domain?.trim() && payload.domain !== 'AUTO';
-      const overrideSeverity = payload.severity?.trim() && payload.severity !== 'AUTO';
-
-      decision = await createDecision({
-        title,
-        constraintSummary: summary,
-        keywords: splitCsv(payload.keywords).length > 0 ? splitCsv(payload.keywords) : parsed.keywords,
-        forbiddenTerms:
-          splitCsv(payload.forbiddenTerms).length > 0
-            ? splitCsv(payload.forbiddenTerms)
-            : parsed.forbiddenTerms,
-        requiredTerms:
-          splitCsv(payload.requiredTerms).length > 0
-            ? splitCsv(payload.requiredTerms)
-            : parsed.requiredTerms,
-        domain: overrideDomain ? normalizeDomain(payload.domain) : parsed.domain,
-        severity: overrideSeverity ? normalizeSeverity(payload.severity) : parsed.severity,
-        ownerAccountId: actorAccountId,
-        ownerDisplayName: actorDisplayName,
-      });
-    }
-
-    await appendAuditEvent({
-      eventType: 'DECISION_REGISTERED',
+    await requireVisibleIssue(issueKey);
+    const { decision } = await registerPolicy({
+      ...payload,
+      requiredControlMode: payload.requiredControlMode,
+      pageId: payload.confluencePageId,
+      expectedPageVersion: undefined,
+      refresh: false,
       issueKey,
-      decisionId: decision.id,
-      decisionTitle: decision.title,
-      actorAccountId,
-      actorDisplayName,
-      metadata: { domain: decision.domain, severity: decision.severity },
+      source: 'ISSUE_PANEL',
     });
-
-    const scan = issueKey
-      ? await scanJiraIssueForDrift({
-          issueKey,
-          triggeredBy: 'USER_PANEL',
-          actorAccountId,
-          actorDisplayName,
-          cloudId: ctx.cloudId,
-          installContext: ctx.installContext,
-          authMode: 'user',
-        })
-      : undefined;
-
-    return { ok: true, decision, scan };
+    return { ok: true, decision };
   } catch (error) {
-    console.error('[issuePanelResolver] registerQuickDecision error:', error);
-    return { ok: false, error: 'Failed to register decision.' };
+    console.error('[issuePanelResolver] registerQuickDecision failed', error);
+    return { ok: false, error: governanceErrorMessage(error, 'Failed to register the policy.') };
   }
 });
 

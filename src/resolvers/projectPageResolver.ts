@@ -1,38 +1,40 @@
 import Resolver from '@forge/resolver';
+import { listRecentConfluencePages, type ConfluencePageSummary } from '../services/confluenceService';
+import { evaluateTextAgainstDecisions, isEvaluableDecision, recomputeScanStatus } from '../services/decisionEngine';
+import { reviewExceptionForIssue, withdrawExceptionForIssue } from '../services/exceptionWorkflow';
 import {
-  fetchConfluencePageById,
-  listRecentConfluencePages,
-  type ConfluencePageSummary,
-} from '../services/confluenceService';
-import { evaluateTextAgainstDecisions } from '../services/decisionEngine';
+  canManagePolicies,
+  canReviewException,
+  canViewDecision,
+  canWithdrawException,
+  GovernanceError,
+  governanceErrorMessage,
+  listVisibleDecisions,
+  requireJiraUser,
+  requirePolicyAdministrator,
+  requireProjectVisibility,
+} from '../services/governanceAuthorization';
+import { fetchRecentProjectIssues, JiraReadUnavailable } from '../services/jiraService';
+import { fetchPolicyPreview, registerPolicy } from '../services/policyWorkflow';
+import { scanProjectIssuesBatch } from '../services/scanOrchestrator';
 import {
-  fetchCurrentJiraUser,
-  fetchRecentProjectIssues,
-  postJiraAuditComment,
-} from '../services/jiraService';
+  emptyTeamworkGraphContext,
+  enrichPolicyFindings,
+  fetchGovernanceGraphOverview,
+} from '../services/teamworkGraphService';
 import {
-  normalizeDomain,
-  normalizeSeverity,
-  parseConfluenceRfcToDecision,
-} from '../services/rfcParser';
-import { scanJiraIssueForDrift, scanProjectIssuesBatch } from '../services/scanOrchestrator';
-import { gatherTeamworkGraphContext } from '../services/teamworkGraphService';
-import {
-  appendAuditEvent,
-  createDecision,
-  findDecisionByConfluencePageId,
+  getDecision,
+  getRegistryVersion,
   isValidConfluencePageId,
   isValidEntityId,
   isValidIssueKey,
   isValidProjectKey,
-  listAllExceptions,
   listAuditEvents,
-  listDecisions,
-  listScanResults,
-  resolveException,
+  listAuditEventsForIssue,
+  listExceptionsForIssue,
+  listScanResultsForIssues,
   sanitizeBoundedText,
   supersedeDecision,
-  validateSafeConfluenceUrl,
 } from '../storage/decisionStore';
 import type {
   AuditEvent,
@@ -46,17 +48,16 @@ import type {
 
 interface ResolverContext {
   cloudId?: string;
-  accountId?: string;
   installContext?: string;
-  extension?: {
-    project?: {
-      key?: string;
-      id?: string;
-    };
-  };
+  extension?: { project?: { key?: string } };
 }
 
-interface DashboardResponse {
+export interface McpStatusSummary {
+  readOnly: boolean;
+  tools: string[];
+}
+
+export interface DashboardResponse {
   ok: boolean;
   projectKey: string;
   decisions: DecisionRecord[];
@@ -65,6 +66,11 @@ interface DashboardResponse {
   auditEvents: AuditEvent[];
   confluencePages: ConfluencePageSummary[];
   graphContext: TeamworkGraphSummary;
+  viewerAccountId?: string;
+  canManagePolicies?: boolean;
+  canResolveExceptionIds?: string[];
+  withdrawableExceptionIds?: string[];
+  mcpStatus: McpStatusSummary;
   error?: string;
 }
 
@@ -78,45 +84,133 @@ export interface SimulationResponse {
 }
 
 const resolver = new Resolver();
+const PROJECT_DASHBOARD_ISSUE_LIMIT = 12;
+const MCP_STATUS: McpStatusSummary = {
+  readOnly: true,
+  tools: ['check-decision-conflicts', 'list-active-decisions'],
+};
 
-function splitCsv(raw?: string): string[] {
-  if (!raw) return [];
-  return raw
-    .split(/[,;|]/)
-    .map((s) => s.trim().toLowerCase().slice(0, 80))
-    .filter((s) => s.length >= 2)
-    .slice(0, 30);
+function getProjectKey(context: ResolverContext): string {
+  const projectKey = context.extension?.project?.key;
+  if (!isValidProjectKey(projectKey)) throw new GovernanceError('Open DecisionTrace from a Jira project.');
+  return projectKey.trim().toUpperCase();
 }
 
 resolver.define('getDashboardData', async (req): Promise<DashboardResponse> => {
-  const ctx = (req.context ?? {}) as ResolverContext;
+  const ctx = req.context as ResolverContext;
   const payload = (req.payload ?? {}) as { spaceKey?: string };
-  const projectKey = ctx.extension?.project?.key ?? '';
+  const fallbackGraph = emptyTeamworkGraphContext('Import a Confluence RFC policy to resolve live governance accountability.');
+  const empty: DashboardResponse = {
+    ok: false,
+    projectKey: '',
+    decisions: [],
+    scans: [],
+    exceptions: [],
+    auditEvents: [],
+    confluencePages: [],
+    graphContext: fallbackGraph,
+    mcpStatus: MCP_STATUS,
+  };
 
   try {
-    const [currentUser, decisions, scans, exceptions, auditEvents, confluencePages] =
-      await Promise.all([
-        fetchCurrentJiraUser(),
-        listDecisions(true),
-        listScanResults(50),
-        listAllExceptions(50),
-        listAuditEvents(40),
-        listRecentConfluencePages(20, payload.spaceKey),
-      ]);
+    const projectKey = getProjectKey(ctx);
+    await requireProjectVisibility(projectKey);
+    const registryVersion = await getRegistryVersion();
+    const [currentUser, administrator, decisions, visibleIssues, confluencePages, registryAudit] = await Promise.all([
+      requireJiraUser(),
+      canManagePolicies(),
+      listVisibleDecisions(true),
+      fetchRecentProjectIssues(projectKey, PROJECT_DASHBOARD_ISSUE_LIMIT),
+      listRecentConfluencePages(20, sanitizeBoundedText(payload.spaceKey, 100) || undefined),
+      listAuditEvents(40),
+    ]);
 
-    const actorAccountId = currentUser?.accountId ?? ctx.accountId;
-    const decisionPageIds = decisions
-      .filter((d) => d.status === 'ACTIVE')
-      .map((d) => d.confluencePageId)
-      .filter((id): id is string => Boolean(id));
+    const visibleDecisions = new Map(decisions.map((decision) => [decision.id, decision]));
+    const visibleActiveDecisions = decisions.filter((decision) => decision.status === 'ACTIVE');
+    const visibleByKey = new Map(visibleIssues.map((issue) => [issue.key, issue]));
+    const issueKeys = [...visibleByKey.keys()];
 
-    const graphContext = await gatherTeamworkGraphContext({
-      accountId: actorAccountId,
-      cloudId: ctx.cloudId,
-      installContext: ctx.installContext,
-      decisionPageIds,
-      allowUserContext: true,
+    // Run batched scan lookup, per-issue exception/audit reads, and live Teamwork Graph overview concurrently.
+    const [cachedScans, exceptionLists, issueAuditLists, graphContext] = await Promise.all([
+      listScanResultsForIssues(issueKeys),
+      Promise.all(issueKeys.map((key) => listExceptionsForIssue(key))),
+      Promise.all(issueKeys.map((key) => listAuditEventsForIssue(key, 12))),
+      fetchGovernanceGraphOverview(visibleActiveDecisions, ctx.cloudId, ctx.installContext),
+    ]);
+
+    const exceptions = exceptionLists.flat()
+      .filter((exception) => visibleDecisions.has(exception.decisionId))
+      .sort((left, right) => right.createdAt.localeCompare(left.createdAt));
+    const exceptionsByIssue = new Map<string, ExceptionRecord[]>();
+    for (const exception of exceptions) {
+      const list = exceptionsByIssue.get(exception.issueKey) ?? [];
+      list.push(exception);
+      exceptionsByIssue.set(exception.issueKey, list);
+    }
+
+    const activeCount = decisions.filter(isEvaluableDecision).length;
+    const validScans = cachedScans.filter((scan) => {
+      const issue = visibleByKey.get(scan.issueKey);
+      return Boolean(
+        issue &&
+        scan.issueId === issue.id &&
+        scan.registryVersion === registryVersion &&
+        scan.reviewFingerprint === issue.reviewFingerprint &&
+        scan.evaluatedDecisionCount === activeCount &&
+        scan.matchedDecisions.every((match) => visibleDecisions.has(match.decisionId))
+      );
     });
+
+    // Recompute scan status locally from already-loaded issue exceptions (avoids extra KVS fan-out).
+    const scans = validScans.map((scan) => {
+      const issueExceptions = exceptionsByIssue.get(scan.issueKey) ?? [];
+      const status = scan.status === 'UNSCANNED'
+        ? { status: scan.status, exceptionState: scan.exceptionState, activeExceptionIds: [] }
+        : recomputeScanStatus(scan.matchedDecisions, issueExceptions, {
+          issueKey: scan.issueKey,
+          reviewFingerprint: scan.reviewFingerprint,
+          evaluatedDecisionCount: scan.evaluatedDecisionCount,
+        });
+      return { ...scan, ...status, graphContext, exceptions: issueExceptions };
+    });
+
+    const nowMs = Date.now();
+    const canResolveExceptionIds = exceptions.filter((exception) => {
+      const issue = visibleByKey.get(exception.issueKey);
+      const decision = visibleDecisions.get(exception.decisionId);
+      return Boolean(
+        issue &&
+        decision &&
+        canReviewException(exception, decision, currentUser.accountId, administrator) &&
+        exception.decisionRevision === decision.updatedAt &&
+        exception.reviewFingerprint === issue.reviewFingerprint &&
+        exception.expiresAt &&
+        Date.parse(exception.expiresAt) > nowMs
+      );
+    }).map((exception) => exception.id);
+
+    const withdrawableExceptionIds = exceptions.filter((exception) => {
+      const issue = visibleByKey.get(exception.issueKey);
+      const decision = visibleDecisions.get(exception.decisionId);
+      return Boolean(
+        issue &&
+        decision &&
+        canWithdrawException(exception, decision, currentUser.accountId) &&
+        exception.decisionRevision === decision.updatedAt &&
+        exception.reviewFingerprint === issue.reviewFingerprint &&
+        exception.expiresAt &&
+        Date.parse(exception.expiresAt) > nowMs
+      );
+    }).map((exception) => exception.id);
+
+    const auditEvents = [...registryAudit.filter((event) => !event.issueKey), ...issueAuditLists.flat()]
+      .filter((event) => event.decisionId && visibleDecisions.has(event.decisionId))
+      .sort((left, right) => right.timestamp.localeCompare(left.timestamp))
+      .slice(0, 40);
+
+    if (await getRegistryVersion() !== registryVersion) {
+      throw new GovernanceError('The policy registry changed. Reload DecisionTrace to see current results.');
+    }
 
     return {
       ok: true,
@@ -127,374 +221,222 @@ resolver.define('getDashboardData', async (req): Promise<DashboardResponse> => {
       auditEvents,
       confluencePages,
       graphContext,
+      viewerAccountId: currentUser.accountId,
+      canManagePolicies: administrator,
+      canResolveExceptionIds,
+      withdrawableExceptionIds,
+      mcpStatus: MCP_STATUS,
     };
   } catch (error) {
-    console.error('[projectPageResolver] getDashboardData error:', error);
-    return {
-      ok: false,
-      projectKey,
-      decisions: [],
-      scans: [],
-      exceptions: [],
-      auditEvents: [],
-      confluencePages: [],
-      graphContext: {
-        available: false,
-        source: 'REST_FALLBACK',
-        echoOk: false,
-        relatedPages: [],
-        relatedIssues: [],
-        teams: [],
-        pageOwners: [],
-        queriedAt: new Date().toISOString(),
-        diagnosticNote: 'Error loading governance dashboard.',
-      },
-      error: 'Failed to load DecisionTrace governance dashboard.',
-    };
+    console.error('[projectPageResolver] getDashboardData failed', error);
+    if (error instanceof JiraReadUnavailable) {
+      return {
+        ...empty,
+        error: 'UNAVAILABLE: Jira project issues are temporarily unavailable. Please retry in a moment.',
+      };
+    }
+    return { ...empty, error: governanceErrorMessage(error, 'DecisionTrace could not load this project dashboard.') };
   }
 });
 
 resolver.define('createDecisionManual', async (req) => {
-  const ctx = (req.context ?? {}) as ResolverContext;
   const payload = (req.payload ?? {}) as {
     title?: string;
     constraintSummary?: string;
     keywords?: string;
     forbiddenTerms?: string;
     requiredTerms?: string;
+    requiredControlMode?: string;
     domain?: string;
     severity?: string;
     confluenceUrl?: string;
   };
 
-  const title = sanitizeBoundedText(payload.title, 200);
-  const constraintSummary = sanitizeBoundedText(payload.constraintSummary, 1000);
-  if (!title || !constraintSummary) {
-    return { ok: false, error: 'Decision Title and Constraint Summary are required.' };
-  }
-
-  const rawUrl = payload.confluenceUrl?.trim();
-  const validatedUrl = validateSafeConfluenceUrl(rawUrl);
-  if (rawUrl && !validatedUrl) {
-    return {
-      ok: false,
-      error: 'Confluence URL must be a valid https:// URL or /wiki/... path.',
-    };
-  }
-
   try {
-    const currentUser = await fetchCurrentJiraUser();
-    const actorAccountId = currentUser?.accountId ?? ctx.accountId ?? 'unknown-user';
-    const actorDisplayName = currentUser?.displayName ?? 'Atlassian User';
-
-    const parsed = parseConfluenceRfcToDecision(title, constraintSummary);
-
-    const decision = await createDecision({
-      title,
-      constraintSummary,
-      keywords:
-        splitCsv(payload.keywords).length > 0 ? splitCsv(payload.keywords) : parsed.keywords,
-      forbiddenTerms:
-        splitCsv(payload.forbiddenTerms).length > 0
-          ? splitCsv(payload.forbiddenTerms)
-          : parsed.forbiddenTerms,
-      requiredTerms:
-        splitCsv(payload.requiredTerms).length > 0
-          ? splitCsv(payload.requiredTerms)
-          : parsed.requiredTerms,
-      domain: payload.domain ? normalizeDomain(payload.domain) : parsed.domain,
-      severity: payload.severity ? normalizeSeverity(payload.severity) : parsed.severity,
-      ownerAccountId: actorAccountId,
-      ownerDisplayName: actorDisplayName,
-      confluenceUrl: validatedUrl,
+    await requireProjectVisibility(getProjectKey(req.context as ResolverContext));
+    const { decision } = await registerPolicy({
+      ...payload,
+      requiredControlMode: payload.requiredControlMode,
+      pageId: undefined,
+      expectedPageVersion: undefined,
+      refresh: false,
+      issueKey: undefined,
+      source: 'DASHBOARD_MANUAL',
     });
-
-    await appendAuditEvent({
-      eventType: 'DECISION_REGISTERED',
-      decisionId: decision.id,
-      decisionTitle: decision.title,
-      actorAccountId,
-      actorDisplayName,
-      metadata: {
-        domain: decision.domain,
-        severity: decision.severity,
-        source: 'DASHBOARD_MANUAL',
-      },
-    });
-
     return { ok: true, decision };
   } catch (error) {
-    console.error('[projectPageResolver] createDecisionManual error:', error);
-    return { ok: false, error: 'Failed to create decision record.' };
+    console.error('[projectPageResolver] createDecisionManual failed', error);
+    return { ok: false, error: governanceErrorMessage(error, 'Failed to create the policy.') };
+  }
+});
+
+resolver.define('previewConfluenceDecision', async (req) => {
+  const { pageId } = (req.payload ?? {}) as { pageId?: string };
+  if (!isValidConfluencePageId(pageId)) return { ok: false, error: 'Select a valid Confluence page.' };
+
+  try {
+    await Promise.all([
+      requireProjectVisibility(getProjectKey(req.context as ResolverContext)),
+      requirePolicyAdministrator(),
+    ]);
+    const { preview } = await fetchPolicyPreview(pageId.trim());
+    return { ok: true, preview };
+  } catch (error) {
+    console.error('[projectPageResolver] previewConfluenceDecision failed', error);
+    return { ok: false, error: governanceErrorMessage(error, 'Failed to preview the Confluence policy.') };
   }
 });
 
 resolver.define('importConfluenceDecision', async (req) => {
-  const ctx = (req.context ?? {}) as ResolverContext;
-  const payload = (req.payload ?? {}) as { pageId?: string };
-  const pageId = payload.pageId?.trim();
-
-  if (!isValidConfluencePageId(pageId)) {
-    return { ok: false, error: 'Valid numeric Confluence pageId is required.' };
+  const { pageId, expectedPageVersion, refresh } = (req.payload ?? {}) as {
+    pageId?: string;
+    expectedPageVersion?: number;
+    refresh?: boolean;
+  };
+  if (!isValidConfluencePageId(pageId)) return { ok: false, error: 'Select a valid Confluence page.' };
+  if (!expectedPageVersion || !Number.isSafeInteger(expectedPageVersion) || expectedPageVersion < 1) {
+    return { ok: false, error: 'Preview this Confluence page before activating its policy.' };
   }
 
   try {
-    const existing = await findDecisionByConfluencePageId(pageId);
-    if (existing) {
-      return {
-        ok: false,
-        error: `This Confluence page is already registered as ACTIVE decision "${existing.title}" (${existing.id}).`,
-      };
-    }
-
-    const [page, currentUser] = await Promise.all([
-      fetchConfluencePageById(pageId, 'user'),
-      fetchCurrentJiraUser(),
-    ]);
-
-    if (!page) {
-      return { ok: false, error: `Could not read Confluence page ${pageId}.` };
-    }
-
-    const actorAccountId = currentUser?.accountId ?? ctx.accountId ?? 'unknown-user';
-    const actorDisplayName = currentUser?.displayName ?? 'Atlassian User';
-    const parsed = parseConfluenceRfcToDecision(page.title, page.storageHtml);
-
-    const decision = await createDecision({
-      title: parsed.title,
-      constraintSummary: parsed.constraintSummary,
-      keywords: parsed.keywords,
-      forbiddenTerms: parsed.forbiddenTerms,
-      requiredTerms: parsed.requiredTerms,
-      domain: parsed.domain,
-      severity: parsed.severity,
-      ownerAccountId: actorAccountId,
-      ownerDisplayName: actorDisplayName,
-      confluencePageId: page.id,
-      confluencePageTitle: page.title,
-      confluenceUrl: page.webUrl,
+    await requireProjectVisibility(getProjectKey(req.context as ResolverContext));
+    const outcome = await registerPolicy({
+      pageId,
+      expectedPageVersion,
+      refresh: refresh === true,
+      source: 'CONFLUENCE_IMPORT',
     });
-
-    await appendAuditEvent({
-      eventType: 'DECISION_REGISTERED',
-      decisionId: decision.id,
-      decisionTitle: decision.title,
-      actorAccountId,
-      actorDisplayName,
-      metadata: {
-        domain: decision.domain,
-        severity: decision.severity,
-        confluencePageId: page.id,
-        source: 'CONFLUENCE_IMPORT',
-      },
-    });
-
-    return { ok: true, decision };
+    return { ok: true, decision: outcome.decision, created: outcome.created };
   } catch (error) {
-    console.error('[projectPageResolver] importConfluenceDecision error:', error);
-    return { ok: false, error: 'Failed to import Confluence RFC.' };
+    console.error('[projectPageResolver] importConfluenceDecision failed', error);
+    return { ok: false, error: governanceErrorMessage(error, 'Failed to import the Confluence policy.') };
   }
 });
 
 resolver.define('supersedeDecision', async (req) => {
-  const ctx = (req.context ?? {}) as ResolverContext;
-  const payload = (req.payload ?? {}) as { decisionId?: string; reason?: string };
-
-  if (!isValidEntityId(payload.decisionId)) {
-    return { ok: false, error: 'Valid decisionId is required.' };
-  }
+  const { decisionId, reason } = (req.payload ?? {}) as { decisionId?: string; reason?: string };
+  if (!isValidEntityId(decisionId)) return { ok: false, error: 'Select a valid policy.' };
 
   try {
-    const currentUser = await fetchCurrentJiraUser();
-    const actorAccountId = currentUser?.accountId ?? ctx.accountId ?? 'unknown-user';
-    const actorDisplayName = currentUser?.displayName ?? 'Atlassian User';
-
-    const updated = await supersedeDecision(payload.decisionId);
-    if (!updated) {
-      return { ok: false, error: 'Decision not found.' };
+    const [actor, existing] = await Promise.all([
+      requirePolicyAdministrator(),
+      getDecision(decisionId),
+      requireProjectVisibility(getProjectKey(req.context as ResolverContext)),
+    ]);
+    if (!existing || !(await canViewDecision(existing))) {
+      return { ok: false, error: 'DecisionTrace could not find a policy you can view.' };
     }
-
-    await appendAuditEvent({
-      eventType: 'DECISION_SUPERSEDED',
-      decisionId: updated.id,
-      decisionTitle: updated.title,
-      actorAccountId,
-      actorDisplayName,
-      justification:
-        sanitizeBoundedText(payload.reason, 1000) ||
-        'Marked SUPERSEDED from DecisionTrace Registry.',
+    const decision = await supersedeDecision(existing, {
+      actorAccountId: actor.accountId,
+      actorDisplayName: actor.displayName,
+      justification: sanitizeBoundedText(reason, 1000) || 'Policy superseded from the DecisionTrace registry.',
     });
-
-    return { ok: true, decision: updated };
+    return { ok: true, decision };
   } catch (error) {
-    console.error('[projectPageResolver] supersedeDecision error:', error);
-    return { ok: false, error: 'Failed to supersede decision.' };
+    console.error('[projectPageResolver] supersedeDecision failed', error);
+    return { ok: false, error: governanceErrorMessage(error, 'Failed to supersede the policy.') };
   }
 });
 
 resolver.define('resolveExceptionFromDashboard', async (req) => {
-  const ctx = (req.context ?? {}) as ResolverContext;
-  const payload = (req.payload ?? {}) as {
+  const { issueKey, exceptionId, resolution } = (req.payload ?? {}) as {
     issueKey?: string;
     exceptionId?: string;
     resolution?: string;
   };
-
-  const resolution = payload.resolution;
-  if (
-    !isValidIssueKey(payload.issueKey) ||
-    !isValidEntityId(payload.exceptionId) ||
-    (resolution !== 'APPROVED' && resolution !== 'REJECTED')
-  ) {
-    return { ok: false, error: 'Invalid issueKey, exceptionId, or resolution.' };
+  if (!isValidIssueKey(issueKey) || !isValidEntityId(exceptionId) ||
+    (resolution !== 'APPROVED' && resolution !== 'REJECTED')) {
+    return { ok: false, error: 'Select a valid exception and review outcome.' };
   }
 
   try {
-    const currentUser = await fetchCurrentJiraUser();
-    const actorAccountId = currentUser?.accountId ?? ctx.accountId ?? 'unknown-user';
-    const actorDisplayName = currentUser?.displayName ?? 'Atlassian User';
-
-    const { record: updated, alreadyResolved } = await resolveException(
-      payload.issueKey,
-      payload.exceptionId,
-      resolution,
-      actorAccountId
-    );
-    if (!updated) {
-      return { ok: false, error: 'Exception record not found.' };
-    }
-    if (alreadyResolved) {
-      return {
-        ok: false,
-        error: `Exception is already ${updated.status} and cannot be re-resolved.`,
-      };
-    }
-
-    await appendAuditEvent({
-      eventType: resolution === 'APPROVED' ? 'EXCEPTION_APPROVED' : 'EXCEPTION_REJECTED',
-      issueKey: updated.issueKey,
-      decisionId: updated.decisionId,
-      decisionTitle: updated.decisionTitle,
-      actorAccountId,
-      actorDisplayName,
-      metadata: {
-        exceptionId: updated.id,
-        selfApproved: Boolean(updated.selfApproved),
-      },
-    });
-
-    await scanJiraIssueForDrift({
-      issueKey: updated.issueKey,
-      triggeredBy: 'USER_PANEL',
-      actorAccountId,
-      actorDisplayName,
-      cloudId: ctx.cloudId,
-      installContext: ctx.installContext,
-      authMode: 'user',
-    });
-
-    const commentPosted = await postJiraAuditComment(
-      updated.issueKey,
-      `Exception ${resolution} for "${updated.decisionTitle}"`,
-      `Resolved by ${actorDisplayName} via DecisionTrace Registry.`
-    );
-
-    return { ok: true, exception: updated, commentPosted };
+    const projectKey = getProjectKey(req.context as ResolverContext);
+    const outcome = await reviewExceptionForIssue({ issueKey: issueKey.trim().toUpperCase(), projectKey, exceptionId, resolution });
+    return { ok: true, ...outcome };
   } catch (error) {
-    console.error('[projectPageResolver] resolveExceptionFromDashboard error:', error);
-    return { ok: false, error: 'Failed to resolve exception.' };
+    console.error('[projectPageResolver] resolveExceptionFromDashboard failed', error);
+    return { ok: false, error: governanceErrorMessage(error, 'Failed to resolve the exception.') };
+  }
+});
+
+resolver.define('withdrawException', async (req) => {
+  const { issueKey, exceptionId } = (req.payload ?? {}) as {
+    issueKey?: string;
+    exceptionId?: string;
+  };
+  if (!isValidIssueKey(issueKey) || !isValidEntityId(exceptionId)) {
+    return { ok: false, error: 'Select a valid pending exception to withdraw.' };
+  }
+
+  try {
+    const projectKey = getProjectKey(req.context as ResolverContext);
+    const outcome = await withdrawExceptionForIssue({
+      issueKey: issueKey.trim().toUpperCase(),
+      projectKey,
+      exceptionId,
+    });
+    return { ok: true, ...outcome, message: 'Exception request withdrawn.' };
+  } catch (error) {
+    console.error('[projectPageResolver] withdrawException failed', error);
+    return { ok: false, error: governanceErrorMessage(error, 'Failed to withdraw the exception.') };
   }
 });
 
 resolver.define('scanProjectIssues', async (req) => {
-  const ctx = (req.context ?? {}) as ResolverContext;
-  const payload = (req.payload ?? {}) as { projectKey?: string };
-  const authoritativeProject = ctx.extension?.project?.key?.trim().toUpperCase();
-  const requestedProject = payload.projectKey?.trim().toUpperCase();
-  const projectKey =
-    (authoritativeProject && isValidProjectKey(authoritativeProject)
-      ? authoritativeProject
-      : undefined) ??
-    (requestedProject && isValidProjectKey(requestedProject) ? requestedProject : undefined);
-
-  if (!projectKey) {
-    return { ok: false, error: 'No valid Jira project key found in context.' };
-  }
+  const ctx = req.context as ResolverContext;
 
   try {
-    const [currentUser, issues] = await Promise.all([
-      fetchCurrentJiraUser(),
-      fetchRecentProjectIssues(projectKey, 10),
-    ]);
-
-    const actorAccountId = currentUser?.accountId ?? ctx.accountId ?? 'unknown-user';
+    const projectKey = getProjectKey(ctx);
+    await requireProjectVisibility(projectKey);
+    const [currentUser, issues] = await Promise.all([requireJiraUser(), fetchRecentProjectIssues(projectKey, 10)]);
     const results = await scanProjectIssuesBatch({
-      issueKeys: issues.map((i) => i.key),
-      actorAccountId,
-      actorDisplayName: currentUser?.displayName,
+      issueKeys: issues,
+      actorAccountId: currentUser.accountId,
+      actorDisplayName: currentUser.displayName,
       cloudId: ctx.cloudId,
       installContext: ctx.installContext,
     });
 
     return {
       ok: true,
+      attemptedCount: issues.length,
+      failedCount: issues.length - results.length,
       scannedCount: results.length,
-      conflictCount: results.filter((r) => r.status === 'CONFLICT').length,
+      conflictCount: results.filter((result) => result.status === 'CONFLICT').length,
       scans: results,
     };
   } catch (error) {
-    console.error('[projectPageResolver] scanProjectIssues error:', error);
-    return { ok: false, error: 'Failed to scan project issues.' };
+    console.error('[projectPageResolver] scanProjectIssues failed', error);
+    if (error instanceof JiraReadUnavailable) {
+      return { ok: false, error: 'UNAVAILABLE: Jira project issues are temporarily unavailable. Please retry in a moment.' };
+    }
+    return { ok: false, error: governanceErrorMessage(error, 'Failed to check the project issues.') };
   }
 });
 
 resolver.define('simulatePrePrDriftCheck', async (req): Promise<SimulationResponse> => {
-  const ctx = (req.context ?? {}) as ResolverContext;
-  const payload = (req.payload ?? {}) as { specText?: string };
-  const specText = sanitizeBoundedText(payload.specText, 25_000);
-
-  if (specText.length < 10) {
-    return {
-      ok: false,
-      error: 'Enter at least 10 characters of a feature specification or PR diff to simulate.',
-    };
+  const ctx = req.context as ResolverContext;
+  const { specText: rawSpec } = (req.payload ?? {}) as { specText?: string };
+  const specText = sanitizeBoundedText(rawSpec, 50_000);
+  if (specText.length < 10 || (typeof rawSpec === 'string' && rawSpec.trim().length > 50_000)) {
+    return { ok: false, error: 'Enter a proposal or diff between 10 and 50,000 characters.' };
   }
 
   try {
-    const [currentUser, activeDecisions] = await Promise.all([
-      fetchCurrentJiraUser(),
-      listDecisions(false),
-    ]);
-
-    const decisionPageIds = activeDecisions
-      .map((d) => d.confluencePageId)
-      .filter((id): id is string => Boolean(id));
-
-    const graphContext = await gatherTeamworkGraphContext({
-      accountId: currentUser?.accountId ?? ctx.accountId,
-      cloudId: ctx.cloudId,
-      installContext: ctx.installContext,
-      decisionPageIds,
-      allowUserContext: true,
-    });
-
-    const evaluation = evaluateTextAgainstDecisions({
-      targetLabel: 'Pre-PR Drift Simulator',
-      text: specText,
-      decisions: activeDecisions,
-      graphContext,
-    });
+    await Promise.all([requireJiraUser(), requireProjectVisibility(getProjectKey(ctx))]);
+    const decisions = await listVisibleDecisions();
+    const evaluation = evaluateTextAgainstDecisions({ targetLabel: 'Pre-PR Drift Simulator', text: specText, decisions });
+    const findings = await enrichPolicyFindings(evaluation.matchedDecisions, ctx);
 
     return {
       ok: true,
       status: evaluation.status,
       evaluatedDecisionCount: evaluation.evaluatedDecisionCount,
-      matchedDecisions: evaluation.matchedDecisions,
-      graphContext,
+      ...findings,
     };
   } catch (error) {
-    console.error('[projectPageResolver] simulatePrePrDriftCheck error:', error);
-    return { ok: false, error: 'Failed to run Pre-PR drift simulation.' };
+    console.error('[projectPageResolver] simulatePrePrDriftCheck failed', error);
+    return { ok: false, error: governanceErrorMessage(error, 'DecisionTrace could not check the proposal.') };
   }
 });
 

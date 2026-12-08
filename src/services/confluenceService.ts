@@ -1,4 +1,4 @@
-import api, { route } from '@forge/api';
+import api, { assumeTrustedRoute, route } from '@forge/api';
 import { isValidConfluencePageId } from '../storage/decisionStore';
 
 export interface ConfluencePageSummary {
@@ -12,6 +12,8 @@ export interface ConfluencePageSummary {
 export interface ConfluencePageDetail extends ConfluencePageSummary {
   storageHtml: string;
   authorId?: string;
+  ownerAccountId?: string;
+  versionAuthorId?: string;
   versionNumber?: number;
 }
 
@@ -21,7 +23,11 @@ interface RawConfluencePage {
   spaceId?: string;
   status?: string;
   authorId?: string;
-  version?: { number?: number };
+  ownerId?: string;
+  version?: {
+    number?: number;
+    authorId?: string;
+  };
   body?: {
     storage?: {
       value?: string;
@@ -41,14 +47,88 @@ interface RawConfluenceSpace {
 
 function buildWebUrl(page: RawConfluencePage, baseUrl?: string): string | undefined {
   const webui = page._links?.webui;
-  if (!webui) return undefined;
   const base = page._links?.base ?? baseUrl;
-  if (base) {
-    const cleanBase = base.replace(/\/$/, '');
-    const cleanWebui = webui.startsWith('/') ? webui : `/${webui}`;
-    return `${cleanBase}${cleanWebui}`;
+  if (!base) return undefined;
+  try {
+    const origin = new URL(base);
+    const path = webui ? `/${webui.replace(/^\/+/, '')}` : `/pages/viewpage.action?pageId=${page.id}`;
+    const url = new URL(path.startsWith('/wiki/') ? path : `/wiki${path}`, origin);
+    return url.protocol === 'https:' ? url.href : undefined;
+  } catch {
+    return undefined;
   }
-  return webui.startsWith('/wiki') ? webui : `/wiki${webui}`;
+}
+
+export async function canViewConfluencePage(pageId: string): Promise<boolean> {
+  if (!isValidConfluencePageId(pageId)) return false;
+  let status: number;
+  try {
+    const response = await api.asUser().requestConfluence(route`/wiki/api/v2/pages/${pageId.trim()}`, {
+      headers: { Accept: 'application/json' },
+    });
+    if (response.ok) return true;
+    status = response.status;
+  } catch {
+    console.error('[confluenceService] Page visibility check unavailable');
+    throw new Error('Confluence policy visibility could not be verified.');
+  }
+  if (status === 403 || status === 404) return false;
+  console.error(`[confluenceService] Page visibility check returned HTTP ${status}`);
+  throw new Error('Confluence policy visibility could not be verified.');
+}
+
+export async function listVisibleConfluencePageIds(pageIds: string[]): Promise<Set<string>> {
+  const requested = [...new Set(pageIds.filter(isValidConfluencePageId).map((id) => id.trim()))];
+  const visible = new Set<string>();
+  if (requested.length === 0) return visible;
+  const batchSize = 25;
+
+  try {
+    for (let offset = 0; offset < requested.length; offset += batchSize) {
+      const batchIds = requested.slice(offset, offset + batchSize);
+      const batch = new Set(batchIds);
+      let cursor: string | undefined;
+
+      const cursors = new Set<string>();
+      for (;;) {
+        const cursorQuery = cursor ? `&cursor=${encodeURIComponent(cursor)}` : '';
+        const path = assumeTrustedRoute(
+          `/wiki/api/v2/pages?limit=${batchSize}&id=${batchIds.join(',')}${cursorQuery}`
+        );
+        const response = await api.asUser().requestConfluence(path, {
+          headers: { Accept: 'application/json' },
+        });
+        if (!response.ok) {
+          if (response.status === 401 || response.status === 403 || response.status === 404) {
+            console.warn(
+              `[confluenceService] Confluence visibility check returned HTTP ${response.status}; hiding Confluence-linked policies for this viewer.`
+            );
+            return new Set<string>();
+          }
+          throw new Error(`Confluence returned HTTP ${response.status}`);
+        }
+        const data = (await response.json()) as { results?: RawConfluencePage[]; _links?: { next?: string } };
+        if (!Array.isArray(data.results)) throw new Error('Confluence returned an invalid page list');
+        for (const page of data.results) {
+          const id = String(page.id);
+          if (batch.has(id)) visible.add(id);
+        }
+
+        const next = data._links?.next ?? /<([^>]+)>\s*;\s*rel="next"/i.exec(response.headers.get('Link') ?? '')?.[1];
+        if (!next || batchIds.every((id) => visible.has(id))) break;
+        const nextCursor = new URL(next, 'https://localhost').searchParams.get('cursor');
+        if (!nextCursor || cursors.has(nextCursor) || cursors.size >= batchSize) {
+          throw new Error('Confluence returned incomplete pagination');
+        }
+        cursors.add(nextCursor);
+        cursor = nextCursor;
+      }
+    }
+    return visible;
+  } catch (error) {
+    console.error('[confluenceService] Bulk policy visibility check unavailable', error);
+    throw new Error('Confluence policy visibility could not be verified.');
+  }
 }
 
 export async function fetchConfluencePageById(
@@ -64,29 +144,33 @@ export async function fetchConfluencePageById(
   try {
     const client = authMode === 'app' ? api.asApp() : api.asUser();
     const res = await client.requestConfluence(
-      route`/wiki/api/v2/pages/${cleanId}?body-format=storage`,
+      route`/wiki/api/v2/pages/${cleanId}?body-format=storage&include-version=true`,
       { headers: { Accept: 'application/json' } }
     );
 
     if (!res.ok) {
-      const text = await res.text();
-      console.error(`[confluenceService] Failed to fetch page ${cleanId} (${res.status}): ${text}`);
+      console.error(`[confluenceService] Failed to fetch page ${cleanId} (${res.status})`);
       return undefined;
     }
 
     const raw = (await res.json()) as RawConfluencePage;
+    const versionAuthorId = raw.version?.authorId;
+    const authorId = raw.authorId ?? versionAuthorId;
+    const ownerAccountId = raw.ownerId ?? authorId;
     return {
       id: raw.id,
       title: raw.title,
       spaceId: raw.spaceId,
       status: raw.status,
-      authorId: raw.authorId,
+      authorId,
+      ownerAccountId,
+      versionAuthorId,
       versionNumber: raw.version?.number,
       storageHtml: raw.body?.storage?.value ?? '',
       webUrl: buildWebUrl(raw),
     };
-  } catch (error) {
-    console.error(`[confluenceService] Error fetching page ${cleanId}:`, error);
+  } catch {
+    console.error(`[confluenceService] Error fetching page ${cleanId}`);
     return undefined;
   }
 }
@@ -128,8 +212,7 @@ export async function listRecentConfluencePages(
     });
 
     if (!res.ok) {
-      const body = await res.text();
-      console.error(`[confluenceService] Failed to list pages (${res.status}): ${body}`);
+      console.error(`[confluenceService] Failed to list pages (${res.status})`);
       return [];
     }
 

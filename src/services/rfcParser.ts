@@ -1,4 +1,4 @@
-import type { DecisionDomain, DecisionSeverity } from '../types';
+import type { DecisionDomain, DecisionSeverity, RequiredControlMode } from '../types';
 
 export interface ParsedDecisionDraft {
   title: string;
@@ -6,6 +6,7 @@ export interface ParsedDecisionDraft {
   keywords: string[];
   forbiddenTerms: string[];
   requiredTerms: string[];
+  requiredControlMode: RequiredControlMode;
   domain: DecisionDomain;
   severity: DecisionSeverity;
 }
@@ -22,19 +23,26 @@ const ENTITY_MAP: Record<string, string> = {
   '&ndash;': ' - ',
 };
 
+const TERM_BOUNDARY = '[\\p{L}\\p{N}]';
+
 function escapeRegex(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function matchesTermBoundary(text: string, term: string): boolean {
+function buildTermPattern(term: string): string | undefined {
   const parts = term
     .trim()
     .toLowerCase()
     .split(/[\s-]+/)
     .filter((p) => p.length > 0)
     .map(escapeRegex);
-  if (parts.length === 0) return false;
-  const regex = new RegExp(`(?<![a-z0-9])${parts.join('[\\s-]+')}(?![a-z0-9])`, 'i');
+  return parts.length > 0 ? parts.join('[\\s-]+') : undefined;
+}
+
+function matchesTermBoundary(text: string, term: string): boolean {
+  const pattern = buildTermPattern(term);
+  if (!pattern) return false;
+  const regex = new RegExp(`(?<!${TERM_BOUNDARY})${pattern}(?!${TERM_BOUNDARY})`, 'iu');
   return regex.test(text);
 }
 
@@ -212,12 +220,23 @@ function extractLabeledField(text: string, label: string): string | undefined {
   return match?.[1]?.trim();
 }
 
+const PLACEHOLDER_TERMS = new Set([
+  'none',
+  'n/a',
+  'na',
+  'n.a.',
+  'null',
+  'nil',
+  'tbd',
+  '-',
+]);
+
 function splitCsvTerms(value: string | undefined): string[] {
   if (!value) return [];
   return value
     .split(/[,;|]/)
     .map((s) => s.trim().toLowerCase())
-    .filter((s) => s.length >= 2);
+    .filter((s) => s.length >= 2 && !PLACEHOLDER_TERMS.has(s));
 }
 
 export function normalizeDomain(raw?: string): DecisionDomain {
@@ -296,6 +315,44 @@ function matchAllowlist(text: string, allowlist: ReadonlyArray<string>): string[
   return allowlist.filter((term) => matchesTermBoundary(text, term));
 }
 
+const FREEFORM_REQUIRED_OVERLAPS: ReadonlyArray<readonly [specific: string, redundant: string]> = [
+  ['aes-256-gcm', 'aes-256'],
+  ['encrypted at rest', 'encryption'],
+  ['immutable audit', 'audit log'],
+  ['tokenization', 'tokenized'],
+];
+
+function deduplicateFreeformRequiredTerms(requiredSet: Set<string>): void {
+  for (const [specific, redundant] of FREEFORM_REQUIRED_OVERLAPS) {
+    if (requiredSet.has(specific)) {
+      requiredSet.delete(redundant);
+    }
+  }
+}
+
+function connectsControlsWithOr(sentences: string[], requiredTerms: string[]): boolean {
+  if (requiredTerms.length < 2) return false;
+  const patterns = requiredTerms
+    .map(buildTermPattern)
+    .filter((pattern): pattern is string => Boolean(pattern));
+  const orConnector = '(?:\\s*,\\s*|\\s+)or\\s+(?:(?:in|with|via|by|a|an|the)\\s+)?';
+
+  for (let i = 0; i < patterns.length; i += 1) {
+    const first = patterns[i];
+    if (!first) continue;
+    for (let j = i + 1; j < patterns.length; j += 1) {
+      const second = patterns[j];
+      if (!second) continue;
+      const forward = new RegExp(`(?<!${TERM_BOUNDARY})${first}${orConnector}${second}(?!${TERM_BOUNDARY})`, 'iu');
+      const reverse = new RegExp(`(?<!${TERM_BOUNDARY})${second}${orConnector}${first}(?!${TERM_BOUNDARY})`, 'iu');
+      if (sentences.some((sentence) => forward.test(sentence) || reverse.test(sentence))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function parseConfluenceRfcToDecision(
   title: string,
   storageHtml: string
@@ -306,13 +363,13 @@ export function parseConfluenceRfcToDecision(
   // 1. Parse explicit structured RFC metadata labels if present
   const explicitDomain = extractLabeledField(plain, 'Domain');
   const explicitSeverity = extractLabeledField(plain, 'Severity');
-  const explicitKeywords = splitCsvTerms(extractLabeledField(plain, 'Keywords'));
-  const explicitForbidden = splitCsvTerms(
-    extractLabeledField(plain, 'Forbidden(?: Terms| Patterns)?')
-  );
-  const explicitRequired = splitCsvTerms(
-    extractLabeledField(plain, 'Required(?: Terms| Guardrails)?')
-  );
+  const explicitKeywordsField = extractLabeledField(plain, 'Keywords');
+  const explicitKeywords = splitCsvTerms(explicitKeywordsField);
+  const explicitForbiddenField = extractLabeledField(plain, 'Forbidden(?: Terms| Patterns)?');
+  const explicitForbidden = splitCsvTerms(explicitForbiddenField);
+  const explicitRequiredField = extractLabeledField(plain, 'Required(?: Terms| Guardrails| Controls)?');
+  const explicitRequired = splitCsvTerms(explicitRequiredField);
+  const explicitControlModeField = extractLabeledField(plain, 'Required Control Mode');
   const explicitSummary =
     extractLabeledField(plain, '(?:Constraint Summary|Decision Summary|Constraint|Rule)') ??
     extractLabeledField(plain, 'Decision');
@@ -324,7 +381,9 @@ export function parseConfluenceRfcToDecision(
     .filter(
       (s) =>
         s.length >= 20 &&
-        !/^(domain|severity|keywords|forbidden|required|owner|status)\s*:/i.test(s)
+        !/^(domain|severity|keywords|forbidden(?: terms| patterns)?|required(?: terms| guardrails| controls| control mode)?|owner|status)\s*:/i.test(
+          s
+        )
     );
 
   const normativeSentences = sentences.filter((s) =>
@@ -340,11 +399,11 @@ export function parseConfluenceRfcToDecision(
     title.trim();
 
   // 3. Populate forbidden & required guardrails:
-  //    Respect explicit RFC fields verbatim; only fall back to prose heuristics when omitted.
+  //    Respect explicit RFC fields verbatim (including explicit "None"); only fall back to prose heuristics when omitted.
   const forbiddenSet = new Set<string>(explicitForbidden);
   const requiredSet = new Set<string>(explicitRequired);
 
-  if (forbiddenSet.size === 0) {
+  if (explicitForbiddenField === undefined) {
     for (const sentence of sentences) {
       if (/\b(must not|never|prohibited|forbidden|do not|disallowed|banned)\b/i.test(sentence)) {
         for (const term of matchAllowlist(sentence, KNOWN_FORBIDDEN_INDICATORS)) {
@@ -354,19 +413,36 @@ export function parseConfluenceRfcToDecision(
     }
   }
 
-  if (requiredSet.size === 0) {
+  const requiredMatchedSentences: string[] = [];
+  if (explicitRequiredField === undefined) {
     for (const sentence of sentences) {
       if (/\b(must|required|mandatory|shall|encrypted)\b/i.test(sentence)) {
-        for (const term of matchAllowlist(sentence, KNOWN_REQUIRED_GUARDRAILS)) {
-          requiredSet.add(term);
+        const matched = matchAllowlist(sentence, KNOWN_REQUIRED_GUARDRAILS);
+        if (matched.length > 0) {
+          requiredMatchedSentences.push(sentence);
+          for (const term of matched) {
+            requiredSet.add(term);
+          }
         }
       }
     }
+    deduplicateFreeformRequiredTerms(requiredSet);
+  }
+
+  const requiredTerms = Array.from(requiredSet).slice(0, 12);
+  let requiredControlMode: RequiredControlMode = 'ALL';
+  if (explicitControlModeField !== undefined) {
+    requiredControlMode = explicitControlModeField.toUpperCase() === 'ANY' ? 'ANY' : 'ALL';
+  } else if (
+    explicitRequiredField === undefined &&
+    connectsControlsWithOr(requiredMatchedSentences, requiredTerms)
+  ) {
+    requiredControlMode = 'ANY';
   }
 
   // 4. Build topic keywords list using strict word-boundary allowlist matching
   const keywordSet = new Set<string>(explicitKeywords);
-  if (keywordSet.size === 0) {
+  if (explicitKeywordsField === undefined && keywordSet.size === 0) {
     for (const term of matchAllowlist(combined, KNOWN_TOPIC_KEYWORDS)) {
       if (!forbiddenSet.has(term) && !requiredSet.has(term)) {
         keywordSet.add(term);
@@ -374,7 +450,7 @@ export function parseConfluenceRfcToDecision(
     }
   }
 
-  if (keywordSet.size < 3) {
+  if (explicitKeywordsField === undefined && keywordSet.size < 3) {
     const titleWords = title
       .toLowerCase()
       .replace(/[^a-z0-9-\s]/g, ' ')
@@ -398,7 +474,8 @@ export function parseConfluenceRfcToDecision(
     constraintSummary: constraintSummary.slice(0, 500),
     keywords: Array.from(keywordSet).slice(0, 15),
     forbiddenTerms: Array.from(forbiddenSet).slice(0, 12),
-    requiredTerms: Array.from(requiredSet).slice(0, 12),
+    requiredTerms,
+    requiredControlMode,
     domain,
     severity,
   };
