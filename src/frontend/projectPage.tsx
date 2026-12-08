@@ -765,31 +765,40 @@ const ProjectPageApp = (): React.ReactElement => {
         </Inline>
 
         {/* Teamwork Graph Accountability Overview Card */}
-        {graphContext && (
-          <Box xcss={surfaceCardStyle}>
-            <Stack space="space.100">
-              <Inline spread="space-between" alignBlock="center" shouldWrap>
-                <Inline space="space.100" alignBlock="center" shouldWrap>
-                  <Heading as="h4">Teamwork Graph accountability</Heading>
-                  <Lozenge appearance={graphContext.available ? 'success' : 'moved'}>
-                    {graphContext.available ? 'Teamwork Graph Active' : 'REST Fallback'}
-                  </Lozenge>
+        {graphContext && (() => {
+          const hasConfluencePolicies = activeDecisions.some((d) => Boolean(d.confluencePageId));
+          const graphBadge = graphContext.available
+            ? { appearance: 'success' as const, label: 'Teamwork Graph Active' }
+            : !hasConfluencePolicies
+              ? { appearance: 'inprogress' as const, label: 'Ready for Confluence RFCs' }
+              : { appearance: 'moved' as const, label: 'REST Fallback' };
+          return (
+            <Box xcss={surfaceCardStyle}>
+              <Stack space="space.100">
+                <Inline spread="space-between" alignBlock="center" shouldWrap>
+                  <Inline space="space.100" alignBlock="center" shouldWrap>
+                    <Heading as="h4">Teamwork Graph accountability</Heading>
+                    <Lozenge appearance={graphBadge.appearance}>{graphBadge.label}</Lozenge>
+                  </Inline>
+                  <Inline space="space.200" alignBlock="center" shouldWrap>
+                    <Inline space="space.050" alignBlock="center">
+                      <Text size="small" color="color.text.subtle">Source owners:</Text>
+                      <Text size="small" weight="semibold">{graphOwners.length}</Text>
+                    </Inline>
+                    <Inline space="space.050" alignBlock="center">
+                      <Text size="small" color="color.text.subtle">Active contributors:</Text>
+                      <Text size="small" weight="semibold">{graphContributorsCount}</Text>
+                    </Inline>
+                    <Inline space="space.050" alignBlock="center">
+                      <Text size="small" color="color.text.subtle">Owning teams:</Text>
+                      <Text size="small" weight="semibold">{graphTeams.length}</Text>
+                    </Inline>
+                    <Inline space="space.050" alignBlock="center">
+                      <Text size="small" color="color.text.subtle">Escalation paths:</Text>
+                      <Text size="small" weight="semibold">{graphEscalationPaths}</Text>
+                    </Inline>
+                  </Inline>
                 </Inline>
-                <Inline space="space.150" alignBlock="center" shouldWrap>
-                  <Text size="small" color="color.text.subtle">
-                    Source owners: <Text weight="semibold">{graphOwners.length}</Text>
-                  </Text>
-                  <Text size="small" color="color.text.subtle">
-                    Active contributors: <Text weight="semibold">{graphContributorsCount}</Text>
-                  </Text>
-                  <Text size="small" color="color.text.subtle">
-                    Owning teams: <Text weight="semibold">{graphTeams.length}</Text>
-                  </Text>
-                  <Text size="small" color="color.text.subtle">
-                    Escalation paths: <Text weight="semibold">{graphEscalationPaths}</Text>
-                  </Text>
-                </Inline>
-              </Inline>
 
               {(graphOwners.length > 0 || graphTeams.length > 0) && (
                 <Inline space="space.200" alignBlock="center" shouldWrap>
@@ -829,14 +838,15 @@ const ProjectPageApp = (): React.ReactElement => {
                 </Inline>
               )}
 
-              {!graphContext.available && graphContext.diagnosticNote && (
-                <Text size="small" color="color.text.subtle">
-                  {graphContext.diagnosticNote}
-                </Text>
-              )}
-            </Stack>
-          </Box>
-        )}
+                {!graphContext.available && graphContext.diagnosticNote && (
+                  <Text size="small" color="color.text.subtle">
+                    {graphContext.diagnosticNote}
+                  </Text>
+                )}
+              </Stack>
+            </Box>
+          );
+        })()}
 
         <Tabs id="decisiontrace-tabs" selected={selectedTab} onChange={setSelectedTab}>
           <TabList>
@@ -1528,19 +1538,23 @@ const ProjectPageApp = (): React.ReactElement => {
                       </Link>
                     )}
                   </Inline>
-                  <Stack space="space.050">
-                    <Text>
-                      <Text weight="semibold">Scope</Text> · {importDraft.preview.keywords.join(', ') || 'No keywords'}
-                    </Text>
-                    <Text>
-                      <Text weight="semibold">Prohibited patterns</Text> · {importDraft.preview.forbiddenTerms.join(', ') || 'None'}
-                    </Text>
-                    <Text>
+                  <Stack space="space.075">
+                    <Inline space="space.075" alignBlock="center" shouldWrap>
+                      <Text weight="semibold">Scope:</Text>
+                      <Text>{importDraft.preview.keywords.join(', ') || 'No keywords'}</Text>
+                    </Inline>
+                    <Inline space="space.075" alignBlock="center" shouldWrap>
+                      <Text weight="semibold">Prohibited patterns:</Text>
+                      <Text>{importDraft.preview.forbiddenTerms.join(', ') || 'None'}</Text>
+                    </Inline>
+                    <Inline space="space.075" alignBlock="center" shouldWrap>
                       <Text weight="semibold">
-                        {importDraft.preview.requiredControlMode === 'ANY' ? 'At least one control required' : 'Required controls'}
+                        {importDraft.preview.requiredControlMode === 'ANY'
+                          ? 'At least one control required:'
+                          : 'Required controls:'}
                       </Text>
-                      {' · '}{importDraft.preview.requiredTerms.join(', ') || 'None'}
-                    </Text>
+                      <Text>{importDraft.preview.requiredTerms.join(', ') || 'None'}</Text>
+                    </Inline>
                   </Stack>
                   {isRenderableAccountId(importDraft.preview.ownerAccountId) && (
                     <Inline space="space.075" alignBlock="center">
