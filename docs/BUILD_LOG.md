@@ -78,43 +78,27 @@ Two independent subagent reviews (Security & Forge Platform Auditor + Product UX
 | Check | Command | Result |
 |---|---|---|
 | TypeScript Strict Check | `npm run typecheck` | **PASS** (0 errors, zero `any`) |
-| Unit & E2E Test Suites | `npm test` | **PASS** (20/20 tests across 3 suites in ~314ms) |
-| Forge Manifest Schema & Module Rules | `@forge/manifest` `FullValidationProcessor` | **PASS** (0 schema, module, key, scope, or trigger errors) |
-| Handler Export Parity | Automated export check across all 7 handlers | **PASS** (7/7 exact matches with `manifest.yml`) |
-| Security & Secrets Hygiene | Automated regex scan + `git status --ignored` | **PASS** (0 hardcoded secrets/URLs/emails; `.env.local` ignored) |
+| Unit & E2E Test Suites | `npm test` | **PASS** (20/20 tests across 3 suites) |
+| Forge Manifest Lint | `forge lint` | **PASS** (0 errors; 1 non-blocking `app.rovo` future-deprecation warning before Jan 5, 2027) |
+| Forge Build & Deploy (`development`) | `forge deploy -e development --non-interactive` | **PASS** — Deployed v2.0.0 (**Eligible for Runs on Atlassian**) |
+| Forge Installation (Jira + Confluence) | `forge install` (`jira` & `confluence`) | **PASS** — Installed with all 10 scopes |
+| Handler Export Parity & Secrets Hygiene | Automated scan + `git status --ignored` | **PASS** (7/7 handlers match; `.env.local` ignored) |
+
+### Bundler Fix Applied During First Deploy
+- Forge CLI's internal `ts-loader` reads root `tsconfig.json` and failed on the first deploy because `noEmit: true` prevented emitting compiled JS.
+- **Fix:** Removed `noEmit` and `allowImportingTsExtensions` from root `tsconfig.json` (scoped to `src/`), added `tsconfig.typecheck.json` extending it for `src/`, `tests/`, and `scripts/`, and pointed `npm run typecheck` to `tsc -p tsconfig.typecheck.json --noEmit`.
 
 ---
 
-## 6. Action Items Requiring User Attention (Ready-to-Run Checklist)
+## 6. Deployment Status & Remaining Manual UI Steps
 
-### Why `forge register` Was Paused for You
-Running `forge developer-spaces list --json` returned `[]` (no Atlassian Developer Space exists on your account yet). Forge CLI requires an interactive TTY prompt to create your first Developer Space, so `manifest.yml` retains the placeholder `app.id: ari:cloud:ecosystem::app/00000000-0000-4000-8000-000000000000` until you run Step 1 below.
-
-### Exact Steps to Go Live (~3 Minutes)
-Open PowerShell in `D:\DecisionTrace` and run:
-
-- [ ] **Step 1 — Create Developer Space & Register App (interactive prompt):**
-  ```powershell
-  forge register "DecisionTrace"
-  ```
-  *(When prompted, create/select your Developer Space; Forge will automatically write your real `app.id` into `manifest.yml`.)*
-
-- [ ] **Step 2 — Lint & Deploy to Development:**
-  ```powershell
-  forge lint
-  forge deploy -e development
-  ```
-
-- [ ] **Step 3 — Install into Jira & Confluence (using your `.env.local` site):**
-  ```powershell
-  forge install -s <YOUR_SITE>.atlassian.net -p jira --confirm-scopes --non-interactive
-  forge install -s <YOUR_SITE>.atlassian.net -p confluence --confirm-scopes --non-interactive
-  ```
-
+- [x] **Step 1 — Developer Space & App Registration:** Completed (`Developer Space: Gour_Space`, real `app.id` written to `manifest.yml`).
+- [x] **Step 2 — Lint & Deploy to Development:** Completed (`Runs on Atlassian` eligible).
+- [x] **Step 3 — Install into Jira & Confluence:** Completed on your dev site.
 - [ ] **Step 4 — Enable External MCP in Atlassian Admin (for Claude Code / Cursor demo):**
   - Open **Atlassian Administration (`admin.atlassian.com`) → Apps → Sites → `<YOUR_SITE>.atlassian.net` → Connected apps → DecisionTrace** and enable **External MCP access**.
-  - Endpoint URL: `https://mcp.atlassian.com/forge/<YOUR_APP_UUID>` (UUID from `manifest.yml` after Step 1).
-
-- [ ] **Step 5 — Live Smoke Test & Public App Sharing (Before Submission):**
+  - Endpoint URL: `https://mcp.atlassian.com/forge/<APP_UUID>` (where `<APP_UUID>` is the UUID at the bottom of `manifest.yml` after `ari:cloud:ecosystem::app/`).
+- [ ] **Step 5 — Live Smoke Test in Jira & Rovo:**
   - Open Jira project `GFG` → **DecisionTrace Registry** → **Import Confluence RFC** (`SD`) → register pages `425986`, `426009`, `458754` → scan `GFG-1`, `GFG-2`, `GFG-3` (verify `GFG-1` & `GFG-2` show **CONFLICT**, `GFG-3` shows **ALIGNED**).
-  - Toggle **App Sharing** in Atlassian Developer Console (`https://developer.atlassian.com/console/myapps/`) to generate the public judge installation link for Devpost.
+- [ ] **Step 6 — Deploy Production & Enable Public App Sharing (Before Devpost Submission):**
+  - Run `forge deploy -e production` and toggle **App Sharing** in Atlassian Developer Console (`https://developer.atlassian.com/console/myapps/`) to generate the public judge installation link required for Codegeist 2026.
