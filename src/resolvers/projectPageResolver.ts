@@ -20,6 +20,7 @@ import {
   requireProjectVisibility,
 } from '../services/governanceAuthorization';
 import { fetchRecentProjectIssues, JiraReadUnavailable } from '../services/jiraService';
+import { buildConfluencePolicyImpact } from '../services/policyImpactService';
 import { fetchPolicyPreview, registerPolicy } from '../services/policyWorkflow';
 import { scanProjectIssuesBatch } from '../services/scanOrchestrator';
 import {
@@ -338,12 +339,19 @@ resolver.define('previewConfluenceDecision', async (req) => {
   if (!isValidConfluencePageId(pageId)) return { ok: false, error: 'Select a valid Confluence page.' };
 
   try {
+    const projectKey = getProjectKey(req.context as ResolverContext);
     await Promise.all([
-      requireProjectVisibility(getProjectKey(req.context as ResolverContext)),
+      requireProjectVisibility(projectKey),
       requirePolicyAdministrator(),
     ]);
-    const { preview } = await fetchPolicyPreview(pageId.trim());
-    return { ok: true, preview };
+    const { preview, existing } = await fetchPolicyPreview(pageId.trim());
+    const impact = await buildConfluencePolicyImpact({
+      projectKey,
+      preview,
+      existingDecision: existing,
+      maxIssues: PROJECT_DASHBOARD_ISSUE_LIMIT,
+    });
+    return { ok: true, preview, impact };
   } catch (error) {
     console.error('[projectPageResolver] previewConfluenceDecision failed', error);
     return { ok: false, error: governanceErrorMessage(error, 'Failed to preview the Confluence policy.') };

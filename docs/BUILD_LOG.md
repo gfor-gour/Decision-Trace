@@ -148,3 +148,41 @@ Following an independent 3-reviewer audit (Forge Platform & Storage Reliability,
    - Aligned `scripts/seedDemoData.ts` RFC-001 (`external event collector`, `mixpanel`, `pseudonymization`, `kms`) while preserving RFC-002 (HealthTech HIPAA PHI) and RFC-003 (FinTech PCI-DSS Stripe Vault).
    - Updated `README.md` and `docs/JUDGE_SETUP_GUIDE.md` with exact UI labels, solo-judge Separation of Duties / **Withdraw request** flow, 2-hop Teamwork Graph verification callout, Rovo Chat prompts, and Zero-Trust Read-Only MCP (`rovo:mcp`) setup.
 
+---
+
+## 8. Phase 2 — Policy-Change Impact Preview, Freshness Visibility & Accuracy Polish
+
+### Differentiator & Governance UX Upgrades
+1. **Bounded Policy-Change Impact Preview (`src/services/policyImpactService.ts`, `src/frontend/projectPage.tsx`, `src/frontend/scanPresentation.tsx`):**
+   - `previewConfluenceDecision` now evaluates recent Jira issues in the current project *before* activating a new Confluence policy or revision, returning `{ ok: true, preview, impact }`.
+   - The Confluence import preview modal renders a bordered **Policy-change impact preview** card showing inline counters (**Evaluated issues**, **Newly need review**, **Prior exceptions invalidated**, **Stay aligned**), a warning banner whenever revision-bound approvals from the prior page version will be invalidated, and up to 6 impacted issues with category badges (`Exception invalidated`, `Newly needs review`, `Still needs review`, `Now aligned`, `Stays aligned`), prior exception badges, and concise reasons.
+2. **Explicit Stale Scan State & Superseded Exception Visibility (`src/frontend/projectPage.tsx`, `src/frontend/issuePanel.tsx`):**
+   - When stored project scans fall behind active policy changes or Jira issue edits, `projectPage.tsx` surfaces a top warning banner (`N issue check(s) are stale`) with one-click **Recheck stale issues**, plus per-row `Stale · policy updated` / `Stale · issue edited` lozenges, `staleReason` messages, and compact snapshot truncation notes (`Showing X of Y findings`) in **Issue checks**.
+   - Both the **Exceptions and audit** tab and Jira issue panel display an explicit **`Superseded by policy update`** (`appearance="moved"`) lozenge on `APPROVED` or `PENDING` exceptions pinned to an outdated policy revision.
+3. **Grouped `AND`/`OR` Controls, Partial Coverage & Accurate Framing:**
+   - Added `formatControlGroups(...)` in `src/frontend/scanPresentation.tsx` to format CNF grouped controls clearly (e.g. `kms AND (eu-central-1 OR eu-west-1)`, `Any one of: aes-256, kms`) across the **Policies** table and Confluence preview modal.
+   - Added `Partial policy coverage` warning banners (`data.coverageNote`, `simResult.coverageNote`, `state.coverageNote`) across the dashboard, Pre-PR simulator, and issue panel when Confluence returns 401/unavailable under fail-closed visibility checks.
+   - Updated Teamwork Graph labels from `"Owning teams"` / `"Escalation teams"` to **`Related teams`** and framed the Pre-PR simulator and MCP checks accurately as **Draft-text advisory checks** (deterministic text evaluation rather than source-code AST or git diff parsing).
+   - Replaced nested `<Text>` elements inside `<Text>` in `issuePanel.tsx` with sibling `<Text>` inside `<Inline>` for strict Forge UI Kit compliance.
+   - Added **Step 6 (Recommended Differentiator): Policy Revision Impact Preview** to `docs/JUDGE_SETUP_GUIDE.md` and aligned `README.md`.
+
+### Ready-to-Paste `app.rovo` Manifest Metadata (Ahead of Jan 5, 2027 Enforcement)
+Once running **Node `>= 22.23.4`** with **`@forge/cli@15+`** (and once the released Forge manifest validator accepts `app.rovo`), paste this block under `app:` in `manifest.yml`:
+
+```yaml
+app:
+  id: ari:cloud:ecosystem::app/<APP_UUID>
+  runtime:
+    name: nodejs22.x
+  rovo:
+    tag: dectrace
+    description: Deterministic Confluence RFC compliance drift detection, policy-change impact preview, and 2-hop Teamwork Graph accountability for Jira.
+    keywords:
+      - compliance
+      - governance
+      - fintech
+      - healthtech
+      - rfc
+```
+
+

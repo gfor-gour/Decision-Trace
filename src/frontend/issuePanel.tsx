@@ -57,6 +57,7 @@ interface IssueGovernanceResponse {
   canManagePolicies?: boolean;
   canResolveExceptionIds?: string[];
   withdrawableExceptionIds?: string[];
+  coverageNote?: string;
   error?: string;
 }
 
@@ -351,6 +352,7 @@ const IssuePanelApp = (): React.ReactElement => {
             canResolveExceptionIds: res.canResolveExceptionIds ?? current?.canResolveExceptionIds,
             withdrawableExceptionIds:
               res.withdrawableExceptionIds ?? current?.withdrawableExceptionIds,
+            coverageNote: res.coverageNote ?? current?.coverageNote,
           }));
         } else {
           await loadState(false);
@@ -420,12 +422,16 @@ const IssuePanelApp = (): React.ReactElement => {
   }
 
   const scan = state?.scan;
+  const coverageNote = state?.coverageNote ?? scan?.coverageNote;
   const status = displayScanStatus(scan?.status, scan?.evaluatedDecisionCount);
   const statusBadge = scanStatusPresentation(status, scan?.exceptionState);
   const canManagePolicies = state?.canManagePolicies === true;
   const viewerAccountId = state?.viewerAccountId;
   const reviewableExceptions = new Set(state?.canResolveExceptionIds);
   const withdrawableExceptions = new Set(state?.withdrawableExceptionIds);
+  const findingByDecisionId = new Map(
+    (scan?.matchedDecisions ?? []).map((match) => [match.decisionId, match])
+  );
   const activeExceptionDecisions = new Set(
     scan?.exceptions
       .filter((exception) => scan.activeExceptionIds.includes(exception.id))
@@ -498,6 +504,12 @@ const IssuePanelApp = (): React.ReactElement => {
           ]}
         >
           <Text>{banner.body}</Text>
+        </SectionMessage>
+      )}
+
+      {coverageNote && (
+        <SectionMessage appearance="warning" title="Partial policy coverage">
+          <Text>{coverageNote}</Text>
         </SectionMessage>
       )}
 
@@ -604,6 +616,21 @@ const IssuePanelApp = (): React.ReactElement => {
             const isRequester = Boolean(
               viewerAccountId && exc.requestedByAccountId === viewerAccountId
             );
+            const activeFinding = findingByDecisionId.get(exc.decisionId);
+            const isSupersededByPolicyUpdate =
+              (exc.status === 'APPROVED' || exc.status === 'PENDING') &&
+              !scan.activeExceptionIds.includes(exc.id) &&
+              Boolean(
+                (activeFinding?.decisionRevision &&
+                  exc.decisionRevision &&
+                  exc.decisionRevision !== activeFinding.decisionRevision) ||
+                  (!activeFinding &&
+                    scan.matchedDecisions.some(
+                      (match) =>
+                        match.decisionTitle === exc.decisionTitle &&
+                        match.decisionId !== exc.decisionId
+                    ))
+              );
             return (
               <Box key={exc.id} xcss={subtleBoxStyle}>
                 <Stack space="space.075">
@@ -612,6 +639,9 @@ const IssuePanelApp = (): React.ReactElement => {
                       <Lozenge appearance={exceptionStatus.appearance}>
                         {exceptionStatus.label}
                       </Lozenge>
+                      {isSupersededByPolicyUpdate && (
+                        <Lozenge appearance="moved">Superseded by policy update</Lozenge>
+                      )}
                       <Text weight="semibold">{exc.decisionTitle}</Text>
                     </Inline>
                     {exc.status === 'PENDING' && canResolve && (
@@ -719,10 +749,11 @@ const IssuePanelApp = (): React.ReactElement => {
                     <Text>{modalError}</Text>
                   </SectionMessage>
                 )}
-                <Text>
-                  Policy: <Text weight="bold">{exceptionTarget.decisionTitle}</Text> (
-                  {exceptionTarget.severity})
-                </Text>
+                <Inline space="space.050" alignBlock="center" shouldWrap>
+                  <Text>Policy:</Text>
+                  <Text weight="bold">{exceptionTarget.decisionTitle}</Text>
+                  <Text color="color.text.subtle">({exceptionTarget.severity})</Text>
+                </Inline>
                 <Box>
                   <Label labelFor="exc-justification">Business and technical justification</Label>
                   <TextArea

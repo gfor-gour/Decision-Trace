@@ -7,8 +7,11 @@ import type {
   ExceptionCoverageState,
   ExceptionRecord,
   MatchedDecision,
+  RequiredControlMode,
+  ScanFreshness,
   ScanStatus,
 } from '../types';
+import type { PolicyImpactCategory } from '../services/policyImpactService';
 
 interface StatusPresentation {
   label: string;
@@ -56,6 +59,75 @@ export function severityAppearance(severity: DecisionSeverity): 'removed' | 'mov
   if (severity === 'HIGH') return 'removed';
   if (severity === 'MEDIUM') return 'moved';
   return 'default';
+}
+
+export function freshnessPresentation(freshness?: ScanFreshness): {
+  label: string;
+  appearance: 'success' | 'moved' | 'default';
+} {
+  switch (freshness) {
+    case 'STALE_POLICY':
+      return { label: 'Stale · policy updated', appearance: 'moved' };
+    case 'STALE_ISSUE':
+      return { label: 'Stale · issue edited', appearance: 'moved' };
+    case 'CURRENT':
+      return { label: 'Current', appearance: 'success' };
+    default:
+      return { label: 'Unchecked', appearance: 'default' };
+  }
+}
+
+export function formatControlGroups(input: {
+  requiredTerms?: string[];
+  requiredControlMode?: RequiredControlMode;
+  requiredControlGroups?: string[][];
+}): string {
+  let groups: string[][];
+  if (input.requiredControlGroups && input.requiredControlGroups.length > 0) {
+    groups = input.requiredControlGroups
+      .map((group) => group.map((term) => term.trim()).filter(Boolean))
+      .filter((group) => group.length > 0);
+  } else if (input.requiredTerms && input.requiredTerms.length > 0) {
+    const terms = input.requiredTerms.map((term) => term.trim()).filter(Boolean);
+    if (terms.length === 0) {
+      groups = [];
+    } else if (input.requiredControlMode === 'ANY') {
+      groups = [terms];
+    } else {
+      groups = terms.map((term) => [term]);
+    }
+  } else {
+    groups = [];
+  }
+
+  if (groups.length === 0) return 'None';
+  if (groups.length === 1) {
+    const firstGroup = groups[0] ?? [];
+    if (firstGroup.length === 0) return 'None';
+    return firstGroup.length > 1 ? `Any one of: ${firstGroup.join(', ')}` : (firstGroup[0] ?? 'None');
+  }
+  if (groups.every((group) => group.length === 1)) {
+    return groups.map((group) => group[0] ?? '').filter(Boolean).join(', ');
+  }
+  return groups
+    .map((group) => (group.length > 1 ? `(${group.join(' OR ')})` : (group[0] ?? '')))
+    .filter(Boolean)
+    .join(' AND ');
+}
+
+export function impactCategoryPresentation(category: PolicyImpactCategory): StatusPresentation {
+  switch (category) {
+    case 'EXCEPTION_INVALIDATED':
+      return { label: 'Exception invalidated', appearance: 'removed' };
+    case 'NEW_CONFLICT':
+      return { label: 'Newly needs review', appearance: 'removed' };
+    case 'CONTINUING_CONFLICT':
+      return { label: 'Still needs review', appearance: 'moved' };
+    case 'RESOLVED_CONFLICT':
+      return { label: 'Now aligned', appearance: 'success' };
+    case 'STAYS_ALIGNED':
+      return { label: 'Stays aligned', appearance: 'success' };
+  }
 }
 
 const AUDIT_EVENT_LABELS: Record<AuditEventType, string> = {
@@ -145,7 +217,7 @@ export function DecisionSignals({ decision }: { decision: MatchedDecision }): Re
     missingSource.filter((term) => !bypassedKeys.has(term.trim().toLowerCase())),
     5
   );
-  const owningTeams = uniqueTerms(decision.ownerTeamNames ?? [], 4);
+  const relatedTeams = uniqueTerms(decision.ownerTeamNames ?? [], 4);
 
   return (
     <TagGroup>
@@ -174,10 +246,10 @@ export function DecisionSignals({ decision }: { decision: MatchedDecision }): Re
           isRemovable={false}
         />
       ))}
-      {owningTeams.map((team) => (
+      {relatedTeams.map((team) => (
         <Tag
           key={`team:${team.toLowerCase()}`}
-          text={`Team: ${team}`}
+          text={`Related team: ${team}`}
           color="purpleLight"
           isRemovable={false}
         />

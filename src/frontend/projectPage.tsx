@@ -44,12 +44,16 @@ import {
   displayScanStatus,
   exceptionStatusPresentation,
   formatAuditEventLabel,
+  formatControlGroups,
   formatDomainLabel,
+  freshnessPresentation,
+  impactCategoryPresentation,
   isRenderableAccountId,
   resolveFullUrl,
   scanStatusPresentation,
   severityAppearance,
 } from './scanPresentation';
+import type { PolicyImpactSummary } from '../services/policyImpactService';
 import type {
   AuditEvent,
   DecisionDomain,
@@ -84,6 +88,8 @@ interface DashboardResponse {
   canManagePolicies?: boolean;
   canResolveExceptionIds?: string[];
   withdrawableExceptionIds?: string[];
+  coverageNote?: string;
+  staleScanCount?: number;
   mcpStatus?: { readOnly: boolean; tools: string[] };
   error?: string;
 }
@@ -104,6 +110,7 @@ interface PolicyPreview {
   keywords: string[];
   forbiddenTerms: string[];
   requiredTerms: string[];
+  requiredControlGroups?: string[][];
   requiredControlMode?: DecisionRecord['requiredControlMode'];
   domain: DecisionDomain;
   severity: DecisionSeverity;
@@ -116,6 +123,7 @@ interface PolicyPreview {
 interface PreviewResponse {
   ok: boolean;
   preview?: PolicyPreview;
+  impact?: PolicyImpactSummary;
   error?: string;
 }
 
@@ -125,6 +133,7 @@ interface SimulationResponse {
   evaluatedDecisionCount?: number;
   matchedDecisions?: MatchedDecision[];
   graphContext?: TeamworkGraphSummary;
+  coverageNote?: string;
   error?: string;
 }
 
@@ -220,6 +229,7 @@ const ProjectPageApp = (): React.ReactElement => {
   const [importDraft, setImportDraft] = useState<{
     page: ConfluencePageSummary;
     preview: PolicyPreview;
+    impact?: PolicyImpactSummary;
   } | null>(null);
   const [banner, setBanner] = useState<{
     appearance: 'success' | 'error' | 'information';
@@ -313,7 +323,7 @@ const ProjectPageApp = (): React.ReactElement => {
     try {
       const res = await callResolver<PreviewResponse>('previewConfluenceDecision', { pageId: page.id });
       if (res.ok && res.preview) {
-        setImportDraft({ page, preview: res.preview });
+        setImportDraft({ page, preview: res.preview, impact: res.impact });
       } else {
         setBanner({
           appearance: 'error',
@@ -476,16 +486,21 @@ const ProjectPageApp = (): React.ReactElement => {
         if (res.scans) {
           const newScans = res.scans;
           const checkedKeys = new Set(newScans.map((scan) => scan.issueKey));
-          setData(
-            (current) =>
-              current && {
-                ...current,
-                scans: [
-                  ...newScans,
-                  ...current.scans.filter((scan) => !checkedKeys.has(scan.issueKey)),
-                ].sort((left, right) => right.scannedAt.localeCompare(left.scannedAt)),
-              }
-          );
+          setData((current) => {
+            if (!current) return current;
+            const mergedScans = [
+              ...newScans,
+              ...current.scans.filter((scan) => !checkedKeys.has(scan.issueKey)),
+            ].sort((left, right) => right.scannedAt.localeCompare(left.scannedAt));
+            const remainingStale = mergedScans.filter(
+              (scan) => scan.freshness === 'STALE_POLICY' || scan.freshness === 'STALE_ISSUE'
+            ).length;
+            return {
+              ...current,
+              scans: mergedScans,
+              staleScanCount: remainingStale,
+            };
+          });
         }
         setBanner({
           appearance: 'information',
@@ -580,12 +595,18 @@ const ProjectPageApp = (): React.ReactElement => {
 
   const decisions = data?.decisions ?? [];
   const activeDecisions = decisions.filter((d) => d.status === 'ACTIVE');
+  const decisionsById = new Map(decisions.map((d) => [d.id, d]));
+  const activeDecisionsById = new Map(activeDecisions.map((d) => [d.id, d]));
   const filteredDecisions =
     domainFilter === 'ALL'
       ? decisions
       : decisions.filter((d) => d.domain === domainFilter);
   const scans = data?.scans ?? [];
   const conflictScans = scans.filter((scan) => scan.status === 'CONFLICT');
+  const staleScanCount =
+    data?.staleScanCount ??
+    scans.filter((scan) => scan.freshness === 'STALE_POLICY' || scan.freshness === 'STALE_ISSUE')
+      .length;
   const exceptions = data?.exceptions ?? [];
   const pendingExceptions = exceptions.filter(
     (exception) =>
@@ -623,7 +644,10 @@ const ProjectPageApp = (): React.ReactElement => {
       importDraft.preview.confluencePageVersion === importDraft.preview.existingPageVersion
   );
   const previewHasControls = Boolean(
-    importDraft && (importDraft.preview.forbiddenTerms.length || importDraft.preview.requiredTerms.length)
+    importDraft &&
+      (importDraft.preview.forbiddenTerms.length ||
+        importDraft.preview.requiredTerms.length ||
+        importDraft.preview.requiredControlGroups?.some((group) => group.length > 0))
   );
   const previewVersionKnown = importDraft?.preview.confluencePageVersion !== undefined;
   const canSubmitManualPolicy = Boolean(
@@ -695,6 +719,35 @@ const ProjectPageApp = (): React.ReactElement => {
             ]}
           >
             <Text>{banner.body}</Text>
+          </SectionMessage>
+        )}
+
+        {data.coverageNote && (
+          <SectionMessage appearance="warning" title="Partial policy coverage">
+            <Text>{data.coverageNote}</Text>
+          </SectionMessage>
+        )}
+
+        {staleScanCount > 0 && (
+          <SectionMessage
+            appearance="warning"
+            title={`${staleScanCount} issue ${staleScanCount === 1 ? 'check is' : 'checks are'} stale`}
+            actions={[
+              <SectionMessageAction
+                key="recheck-stale"
+                onClick={() => {
+                  if (busyKey === null && !loading && activeDecisions.length > 0) {
+                    void handleScanProject();
+                  }
+                }}
+              >
+                Recheck stale issues
+              </SectionMessageAction>,
+            ]}
+          >
+            <Text>
+              Active policies or issue content changed since these checks ran. Recheck recent issues to refresh compliance status.
+            </Text>
           </SectionMessage>
         )}
 
@@ -790,7 +843,7 @@ const ProjectPageApp = (): React.ReactElement => {
                       <Text size="small" weight="semibold">{graphContributorsCount}</Text>
                     </Inline>
                     <Inline space="space.050" alignBlock="center">
-                      <Text size="small" color="color.text.subtle">Owning teams:</Text>
+                      <Text size="small" color="color.text.subtle">Related teams:</Text>
                       <Text size="small" weight="semibold">{graphTeams.length}</Text>
                     </Inline>
                     <Inline space="space.050" alignBlock="center">
@@ -821,7 +874,7 @@ const ProjectPageApp = (): React.ReactElement => {
                   {graphTeams.length > 0 && (
                     <Inline space="space.075" alignBlock="center" shouldWrap>
                       <Text size="small" color="color.text.subtle">
-                        Escalation teams
+                        Related teams
                       </Text>
                       <TagGroup>
                         {graphTeams.slice(0, 6).map((team) => (
@@ -960,7 +1013,7 @@ const ProjectPageApp = (): React.ReactElement => {
                                   Prohibited: {d.forbiddenTerms.join(', ') || 'None'}
                                 </Text>
                                 <Text size="small">
-                                  {d.requiredControlMode === 'ANY' ? 'Any 1 control' : 'Required controls'} · {d.requiredTerms.join(', ') || 'None'}
+                                  Required controls: {formatControlGroups(d)}
                                 </Text>
                               </Stack>
                             ),
@@ -1116,6 +1169,9 @@ const ProjectPageApp = (): React.ReactElement => {
                     const issueHref = buildIssueUrl(s.issueKey, siteUrl);
                     const status = displayScanStatus(s.status, s.evaluatedDecisionCount);
                     const result = scanStatusPresentation(status, s.exceptionState);
+                    const isStale =
+                      s.freshness === 'STALE_POLICY' || s.freshness === 'STALE_ISSUE';
+                    const freshnessBadge = isStale ? freshnessPresentation(s.freshness) : null;
                     return {
                       key: s.issueKey,
                       cells: [
@@ -1139,17 +1195,38 @@ const ProjectPageApp = (): React.ReactElement => {
                         {
                           key: 'status',
                           content: (
-                            <Lozenge appearance={result.appearance}>
-                              {result.label}
-                            </Lozenge>
+                            <Stack space="space.050" alignInline="start">
+                              <Inline space="space.075" alignBlock="center" shouldWrap>
+                                <Lozenge appearance={result.appearance}>
+                                  {result.label}
+                                </Lozenge>
+                                {freshnessBadge && (
+                                  <Lozenge appearance={freshnessBadge.appearance}>
+                                    {freshnessBadge.label}
+                                  </Lozenge>
+                                )}
+                              </Inline>
+                              {isStale && s.staleReason && (
+                                <Text size="small" color="color.text.subtle">
+                                  {s.staleReason}
+                                </Text>
+                              )}
+                            </Stack>
                           ),
                         },
                         {
                           key: 'conflicts',
                           content: (
-                            <Text>
-                              {s.matchedDecisions.map((match) => match.decisionTitle).join(' · ') || '—'}
-                            </Text>
+                            <Stack space="space.025">
+                              <Text>
+                                {s.matchedDecisions.map((match) => match.decisionTitle).join(' · ') || '—'}
+                              </Text>
+                              {s.findingsTruncated && s.totalFindingCount && (
+                                <Text size="small" color="color.text.subtlest">
+                                  Showing {s.matchedDecisions.length} of {s.totalFindingCount} findings
+                                </Text>
+                              )}
+                            </Stack>
                           ),
                         },
                         {
@@ -1196,6 +1273,17 @@ const ProjectPageApp = (): React.ReactElement => {
                         const isRequester = Boolean(
                           viewerAccountId && e.requestedByAccountId === viewerAccountId
                         );
+                        const activeDecision = activeDecisionsById.get(e.decisionId);
+                        const recordedDecision = decisionsById.get(e.decisionId);
+                        const isSupersededByPolicyUpdate =
+                          (e.status === 'APPROVED' || e.status === 'PENDING') &&
+                          Boolean(
+                            (activeDecision &&
+                              e.decisionRevision &&
+                              e.decisionRevision !== activeDecision.updatedAt) ||
+                              (recordedDecision?.status === 'SUPERSEDED' &&
+                                Boolean(recordedDecision.supersededByDecisionId))
+                          );
                         return {
                           key: e.id,
                           cells: [
@@ -1218,7 +1306,16 @@ const ProjectPageApp = (): React.ReactElement => {
                               key: 'status',
                               content: (
                                 <Stack space="space.050" alignInline="start">
-                                  <Lozenge appearance={exceptionStatus.appearance}>{exceptionStatus.label}</Lozenge>
+                                  <Inline space="space.075" alignBlock="center" shouldWrap>
+                                    <Lozenge appearance={exceptionStatus.appearance}>
+                                      {exceptionStatus.label}
+                                    </Lozenge>
+                                    {isSupersededByPolicyUpdate && (
+                                      <Lozenge appearance="moved">
+                                        Superseded by policy update
+                                      </Lozenge>
+                                    )}
+                                  </Inline>
                                   {e.expiresAt && e.status !== 'WITHDRAWN' && (
                                     <Text size="small" color="color.text.subtle">Expires {formatDate(e.expiresAt)}</Text>
                                   )}
@@ -1381,9 +1478,9 @@ const ProjectPageApp = (): React.ReactElement => {
                       </Text>
                     </Inline>
                     <Text size="small" color="color.text.subtle">
-                      External IDE coding agents (Claude Code, Cursor, VS Code) get instant shift-left drift
-                      checks before opening a pull request, while policy activation and exception approvals
-                      remain admin and human-gated inside Jira and Rovo.
+                      External IDE coding agents (Claude Code, Cursor, VS Code) get instant draft-text
+                      advisory checks before opening a pull request, while policy activation and exception
+                      approvals remain admin and human-gated inside Jira and Rovo.
                     </Text>
                     <Inline space="space.100" alignBlock="center" shouldWrap>
                       <Text size="small" weight="semibold">
@@ -1399,7 +1496,12 @@ const ProjectPageApp = (): React.ReactElement => {
                 <Box xcss={surfaceCardStyle}>
                   <Stack space="space.150">
                     <Inline spread="space-between" alignBlock="center" shouldWrap>
-                      <Label labelFor="sim-spec">Proposed change</Label>
+                      <Stack space="space.025">
+                        <Label labelFor="sim-spec">Draft-text advisory check</Label>
+                        <Text size="small" color="color.text.subtle">
+                          Evaluates pasted design text, ticket drafts, or change summaries against active policies (deterministic text check — not a source-code AST or git diff parser).
+                        </Text>
+                      </Stack>
                       <ButtonGroup>
                         <Button
                           appearance="subtle"
@@ -1421,7 +1523,7 @@ const ProjectPageApp = (): React.ReactElement => {
                     </Inline>
                     <TextArea
                       id="sim-spec"
-                      placeholder="Paste a draft specification or the relevant part of a diff."
+                      placeholder="Paste a draft design specification, ticket text, or proposed change summary for a draft-text advisory check."
                       value={simSpec}
                       isDisabled={busyKey === 'simulate'}
                       onChange={(e) => updateSpec(e.target.value)}
@@ -1434,7 +1536,7 @@ const ProjectPageApp = (): React.ReactElement => {
                         isDisabled={simSpec.trim().length < 10 || busyKey !== null}
                         onClick={() => void handleRunSimulation()}
                       >
-                        Check proposed change
+                        Run draft-text advisory check
                       </LoadingButton>
                       <Text size="small" color="color.text.subtlest">
                         {activeDecisions.length} active {activeDecisions.length === 1 ? 'policy' : 'policies'}
@@ -1445,16 +1547,22 @@ const ProjectPageApp = (): React.ReactElement => {
 
                 {simResult && !simResult.ok && (
                   <SectionMessage appearance="error" title="Check unavailable">
-                    <Text>{simResult.error ?? 'Unable to evaluate specification.'}</Text>
+                    <Text>{simResult.error ?? 'Unable to evaluate draft text.'}</Text>
                   </SectionMessage>
                 )}
 
                 {simResult && simResult.ok && (
                   <Stack space="space.150">
+                    {simResult.coverageNote && (
+                      <SectionMessage appearance="warning" title="Partial policy coverage">
+                        <Text>{simResult.coverageNote}</Text>
+                      </SectionMessage>
+                    )}
+
                     <Inline space="space.100" alignBlock="center" shouldWrap>
-                      <Lozenge appearance="inprogress">Advisory</Lozenge>
+                      <Lozenge appearance="inprogress">Draft-text advisory</Lozenge>
                       <Text size="small" color="color.text.subtle">
-                        PR gate recommendation
+                        Advisory pre-PR recommendation
                       </Text>
                       <Lozenge appearance={simulationPrGate.appearance}>
                         {simulationPrGate.label}
@@ -1470,7 +1578,7 @@ const ProjectPageApp = (): React.ReactElement => {
                           ? 'Activate a policy in the registry before evaluating this draft.'
                           : simulationStatus === 'UNSCANNED'
                             ? 'Retry when the relevant policies are available.'
-                            : `Checked ${simResult.evaluatedDecisionCount ?? 0} active policies. Review this result before opening a pull request.`}
+                            : `Checked ${simResult.evaluatedDecisionCount ?? 0} active policies against the draft text. Review this advisory result before opening a pull request.`}
                       </Text>
                     </SectionMessage>
 
@@ -1504,7 +1612,7 @@ const ProjectPageApp = (): React.ReactElement => {
                   setModalError(null);
                 }
               }}
-              width="medium"
+              width="large"
             >
               <ModalHeader>
                 <ModalTitle>Review policy before activation</ModalTitle>
@@ -1548,12 +1656,8 @@ const ProjectPageApp = (): React.ReactElement => {
                       <Text>{importDraft.preview.forbiddenTerms.join(', ') || 'None'}</Text>
                     </Inline>
                     <Inline space="space.075" alignBlock="center" shouldWrap>
-                      <Text weight="semibold">
-                        {importDraft.preview.requiredControlMode === 'ANY'
-                          ? 'At least one control required:'
-                          : 'Required controls:'}
-                      </Text>
-                      <Text>{importDraft.preview.requiredTerms.join(', ') || 'None'}</Text>
+                      <Text weight="semibold">Required controls:</Text>
+                      <Text>{formatControlGroups(importDraft.preview)}</Text>
                     </Inline>
                   </Stack>
                   {isRenderableAccountId(importDraft.preview.ownerAccountId) && (
@@ -1562,6 +1666,106 @@ const ProjectPageApp = (): React.ReactElement => {
                       <User accountId={importDraft.preview.ownerAccountId} />
                     </Inline>
                   )}
+
+                  {importDraft.impact && (
+                    <Box xcss={surfaceCardStyle}>
+                      <Stack space="space.150">
+                        <Heading as="h4">
+                          Policy-change impact preview ({importDraft.impact.projectKey})
+                        </Heading>
+                        <Inline space="space.200" alignBlock="center" shouldWrap>
+                          <Inline space="space.050" alignBlock="center" shouldWrap>
+                            <Text size="small" color="color.text.subtle">Evaluated issues:</Text>
+                            <Text size="small" weight="semibold">
+                              {importDraft.impact.evaluatedIssueCount}
+                            </Text>
+                          </Inline>
+                          <Inline space="space.050" alignBlock="center" shouldWrap>
+                            <Text size="small" color="color.text.subtle">Newly need review:</Text>
+                            <Text size="small" weight="semibold">
+                              {importDraft.impact.newlyConflictingCount}
+                            </Text>
+                          </Inline>
+                          <Inline space="space.050" alignBlock="center" shouldWrap>
+                            <Text size="small" color="color.text.subtle">
+                              Prior exceptions invalidated:
+                            </Text>
+                            <Text size="small" weight="semibold">
+                              {importDraft.impact.invalidatedExceptionCount}
+                            </Text>
+                          </Inline>
+                          <Inline space="space.050" alignBlock="center" shouldWrap>
+                            <Text size="small" color="color.text.subtle">Stay aligned:</Text>
+                            <Text size="small" weight="semibold">
+                              {importDraft.impact.staysAlignedCount}
+                            </Text>
+                          </Inline>
+                        </Inline>
+
+                        {importDraft.impact.invalidatedExceptionCount > 0 && (
+                          <SectionMessage
+                            appearance="warning"
+                            title="Prior exceptions will be invalidated"
+                          >
+                            <Text>
+                              {importDraft.impact.existingPageVersion !== undefined &&
+                              importDraft.impact.candidatePageVersion !== undefined
+                                ? `Revision-bound approvals from v${importDraft.impact.existingPageVersion} will not carry over to v${importDraft.impact.candidatePageVersion} and will require fresh review after activation.`
+                                : 'Revision-bound approvals from the prior policy revision will not carry over to this version and will require fresh review after activation.'}
+                            </Text>
+                          </SectionMessage>
+                        )}
+
+                        {importDraft.impact.affectedIssues.length > 0 ? (
+                          <Stack space="space.100">
+                            {importDraft.impact.affectedIssues.slice(0, 6).map((item) => {
+                              const category = impactCategoryPresentation(item.impactType);
+                              const itemHref = buildIssueUrl(item.issueKey, siteUrl);
+                              return (
+                                <Stack key={item.issueKey} space="space.025">
+                                  <Inline space="space.075" alignBlock="center" shouldWrap>
+                                    {itemHref ? (
+                                      <Link href={itemHref} openNewTab>
+                                        {item.issueKey}
+                                      </Link>
+                                    ) : (
+                                      <Text weight="bold">{item.issueKey}</Text>
+                                    )}
+                                    <Text size="small">{item.issueSummary}</Text>
+                                    <Lozenge appearance={category.appearance}>
+                                      {category.label}
+                                    </Lozenge>
+                                    {item.invalidatedExceptionStatus && (
+                                      <Lozenge appearance="moved">
+                                        Prior {item.invalidatedExceptionStatus} exception
+                                      </Lozenge>
+                                    )}
+                                  </Inline>
+                                  {item.afterStatus === 'CONFLICT' && item.reason && (
+                                    <Text size="small" color="color.text.subtle">
+                                      {item.reason}
+                                    </Text>
+                                  )}
+                                </Stack>
+                              );
+                            })}
+                            {importDraft.impact.affectedIssues.length > 6 && (
+                              <Text size="small" color="color.text.subtlest">
+                                Showing 6 of {importDraft.impact.affectedIssues.length} affected issues in{' '}
+                                {importDraft.impact.projectKey}.
+                              </Text>
+                            )}
+                          </Stack>
+                        ) : (
+                          <Text size="small" color="color.text.subtle">
+                            No recently checked issues in {importDraft.impact.projectKey} are newly
+                            impacted by this policy.
+                          </Text>
+                        )}
+                      </Stack>
+                    </Box>
+                  )}
+
                   {!previewVersionKnown ? (
                     <SectionMessage appearance="warning" title="Source version unavailable">
                       <Text>Reopen the preview when the published Confluence version is available.</Text>
