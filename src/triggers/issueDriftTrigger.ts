@@ -2,7 +2,7 @@ import { InvocationError, InvocationErrorCode } from '@forge/events';
 import { JiraReadUnavailable } from '../services/jiraService';
 import { scanJiraIssueForDrift } from '../services/scanOrchestrator';
 
-interface JiraIssueTriggerEvent {
+export interface JiraIssueTriggerEvent {
   eventType?: string;
   selfGenerated?: boolean;
   atlassianId?: string;
@@ -11,10 +11,47 @@ interface JiraIssueTriggerEvent {
     id?: string;
     key?: string;
   };
+  changelog?: {
+    items?: Array<{
+      field?: string;
+      fieldId?: string;
+    }>;
+  };
 }
 
 interface TriggerContext {
   cloudId?: string;
+}
+
+const EVALUATED_ISSUE_FIELDS = new Set(['summary', 'description', 'labels', 'components']);
+
+export function shouldScanTriggerEvent(
+  event: JiraIssueTriggerEvent
+): { scan: boolean; reason?: string } {
+  if (event.selfGenerated) {
+    return { scan: false, reason: 'self-generated' };
+  }
+
+  if (!event.issue?.key?.trim()) {
+    return { scan: false, reason: 'missing-issue-key' };
+  }
+
+  if (
+    event.eventType === 'avi:jira:updated:issue' &&
+    Array.isArray(event.changelog?.items) &&
+    event.changelog.items.length > 0
+  ) {
+    const hasEvaluatedFieldChange = event.changelog.items.some(
+      (item) =>
+        EVALUATED_ISSUE_FIELDS.has((item.field ?? '').trim().toLowerCase()) ||
+        EVALUATED_ISSUE_FIELDS.has((item.fieldId ?? '').trim().toLowerCase())
+    );
+    if (!hasEvaluatedFieldChange) {
+      return { scan: false, reason: 'non-evaluated-fields-only' };
+    }
+  }
+
+  return { scan: true };
 }
 
 function isTransientTriggerError(error: unknown): boolean {
@@ -33,16 +70,21 @@ export async function run(
   event: JiraIssueTriggerEvent,
   context: TriggerContext
 ): Promise<void | InvocationError> {
-  if (event.selfGenerated) {
-    console.log('[issueDriftTrigger] Skipping self-generated Jira event.');
+  const decision = shouldScanTriggerEvent(event);
+  if (!decision.scan) {
+    if (decision.reason === 'missing-issue-key') {
+      console.error('[issueDriftTrigger] Received trigger event without issue.key');
+    } else if (decision.reason === 'self-generated') {
+      console.log('[issueDriftTrigger] Skipping self-generated Jira event.');
+    } else {
+      console.log(
+        `[issueDriftTrigger] Skipping ${event.issue?.key ?? 'unknown'} (${decision.reason ?? 'filtered'}).`
+      );
+    }
     return;
   }
 
-  const issueKey = event.issue?.key;
-  if (!issueKey) {
-    console.error('[issueDriftTrigger] Received trigger event without issue.key');
-    return;
-  }
+  const issueKey = event.issue!.key!;
 
   try {
     console.log(

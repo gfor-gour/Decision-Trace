@@ -63,6 +63,8 @@ export interface CheckDecisionConflictsActionOutput {
   recommendedAction: string;
   evaluatedDecisionCount: number;
   conflictCount: number;
+  totalFindingCount?: number;
+  coverageNote?: string;
   matchedDecisions: MatchedDecision[];
   exceptions: Array<Pick<ExceptionRecord, 'id' | 'issueKey' | 'decisionId' | 'status' | 'expiresAt'>>;
   graphContext: Pick<
@@ -112,6 +114,7 @@ export interface ListActiveDecisionsActionOutput {
     keywords: string[];
     forbiddenTerms: string[];
     requiredTerms: string[];
+    requiredControlGroups?: string[][];
     requiredControlMode: 'ALL' | 'ANY';
     ownerAccountId?: string;
     ownerDisplayName?: string;

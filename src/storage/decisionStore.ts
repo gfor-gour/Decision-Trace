@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { Filter, FilterConditions, kvs, WhereConditions } from '@forge/kvs';
 import type {
   AuditEvent,
+  ConflictFinding,
   CreateDecisionInput,
   DecisionRecord,
   ExceptionRecord,
@@ -20,9 +21,13 @@ const REGISTRY_STATE_KEY = 'registry';
 const MAX_EPOCH_MS = 9_999_999_999_999;
 const KVS_PAGE_SIZE = 20;
 const KVS_BATCH_GET_LIMIT = 25;
+const KVS_BATCH_GET_CONCURRENCY = 4;
 const MAX_ACTIVE_POLICIES = 500;
 const GOVERNANCE_STATE_ENTITY = 'governance-state';
 const EXCEPTION_VALIDITY_MS = 14 * 24 * 60 * 60 * 1000;
+const DEFAULT_MAX_SCAN_BYTES = 180_000;
+const MAX_STORED_FINDINGS = 20;
+const MAX_STORED_EXCEPTIONS = 50;
 
 type AuditInput = Omit<AuditEvent, 'id' | 'timestamp'>;
 type PolicyAuditInput = Omit<AuditInput, 'eventType' | 'decisionId' | 'decisionTitle'>;
@@ -97,19 +102,36 @@ function makeInvertedTimestampKey(isoTimestamp: string): string {
   return String(inverted).padStart(13, '0');
 }
 
-function normalizeTermList(terms?: string[]): string[] {
-  if (!terms) return [];
+function normalizeTermList(terms?: string[], maxItems = 30): string[] {
+  if (!Array.isArray(terms)) return [];
   const seen = new Set<string>();
   const cleaned: string[] = [];
   for (const raw of terms) {
+    if (typeof raw !== 'string') continue;
     const trimmed = raw.trim().toLowerCase().slice(0, 80);
     if (trimmed.length >= 2 && !seen.has(trimmed)) {
       seen.add(trimmed);
       cleaned.push(trimmed);
-      if (cleaned.length >= 30) break;
+      if (cleaned.length >= maxItems) break;
     }
   }
   return cleaned;
+}
+
+function normalizeControlGroups(groups?: string[][]): string[][] | undefined {
+  if (!Array.isArray(groups) || groups.length === 0) return undefined;
+  const seenGroups = new Set<string>();
+  const cleaned: string[][] = [];
+  for (const group of groups) {
+    const normalizedGroup = normalizeTermList(group, 8);
+    if (normalizedGroup.length === 0) continue;
+    const signature = normalizedGroup.join('\0');
+    if (seenGroups.has(signature)) continue;
+    seenGroups.add(signature);
+    cleaned.push(normalizedGroup);
+    if (cleaned.length >= 12) break;
+  }
+  return cleaned.length > 0 ? cleaned : undefined;
 }
 
 /**
@@ -200,13 +222,19 @@ export async function createDecision(
 ): Promise<DecisionRecord> {
   const now = new Date().toISOString();
   const id = generateId('dec');
+  const requiredControlGroups = normalizeControlGroups(input.requiredControlGroups);
+  const requiredTerms = normalizeTermList([
+    ...(input.requiredTerms ?? []),
+    ...(requiredControlGroups?.flat() ?? []),
+  ]);
   const record: DecisionRecord = {
     id,
     title: sanitizeBoundedText(input.title, 200),
     constraintSummary: sanitizeBoundedText(input.constraintSummary, 1000),
     keywords: normalizeTermList(input.keywords),
     forbiddenTerms: normalizeTermList(input.forbiddenTerms),
-    requiredTerms: normalizeTermList(input.requiredTerms),
+    requiredTerms,
+    ...(requiredControlGroups ? { requiredControlGroups } : {}),
     requiredControlMode: input.requiredControlMode ?? 'ALL',
     domain: input.domain,
     severity: input.severity,
@@ -229,7 +257,11 @@ export async function createDecision(
     createdAt: now,
     updatedAt: now,
   };
-  if (record.forbiddenTerms.length === 0 && record.requiredTerms.length === 0) {
+  if (
+    record.forbiddenTerms.length === 0 &&
+    record.requiredTerms.length === 0 &&
+    !record.requiredControlGroups?.length
+  ) {
     throw new Error('An active policy must have at least one normalized control.');
   }
   if (record.confluencePageId && (!record.confluencePageVersion ||
@@ -291,14 +323,26 @@ export async function getDecision(id: string): Promise<DecisionRecord | undefine
 }
 
 async function loadDecisions(ids: string[]): Promise<DecisionRecord[]> {
-  const decisions: DecisionRecord[] = [];
+  const chunks: Array<Array<{ key: string }>> = [];
   for (let i = 0; i < ids.length; i += KVS_PAGE_SIZE) {
-    const keys = ids.slice(i, i + KVS_PAGE_SIZE).map((id) => ({ key: `${DECISION_PREFIX}${id}` }));
-    const batch = await kvs.batchGet<DecisionRecord>(keys);
-    if (batch.failedKeys.length || batch.successfulKeys.length !== keys.length) {
-      throw new Error('Forge Storage did not return all policies in the registry.');
+    chunks.push(ids.slice(i, i + KVS_PAGE_SIZE).map((id) => ({ key: `${DECISION_PREFIX}${id}` })));
+  }
+
+  const decisions: DecisionRecord[] = [];
+  for (let i = 0; i < chunks.length; i += KVS_BATCH_GET_CONCURRENCY) {
+    const wave = chunks.slice(i, i + KVS_BATCH_GET_CONCURRENCY);
+    const batches = await Promise.all(
+      wave.map(async (keys) => {
+        const batch = await kvs.batchGet<DecisionRecord>(keys);
+        if (batch.failedKeys.length || batch.successfulKeys.length !== keys.length) {
+          throw new Error('Forge Storage did not return all policies in the registry.');
+        }
+        return batch.successfulKeys.map((item) => item.value);
+      })
+    );
+    for (const batchValues of batches) {
+      decisions.push(...batchValues);
     }
-    decisions.push(...batch.successfulKeys.map((item) => item.value));
   }
   return decisions;
 }
@@ -363,6 +407,115 @@ export async function supersedeDecision(existing: DecisionRecord, audit: PolicyA
   return updated;
 }
 
+function compactStringList(items: string[] | undefined, maxItems: number, maxLen: number): string[] {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const compacted: string[] = [];
+  for (const item of items) {
+    const cleaned = sanitizeBoundedText(item, maxLen);
+    if (cleaned) {
+      compacted.push(cleaned);
+      if (compacted.length >= maxItems) break;
+    }
+  }
+  return compacted;
+}
+
+function compactFindingForStorage(finding: ConflictFinding): ConflictFinding {
+  return {
+    matchType: finding.matchType,
+    terms: compactStringList(finding.terms, 8, 120),
+    evidence: compactStringList(finding.evidence, 8, 120),
+    reason: sanitizeBoundedText(finding.reason, 240),
+  };
+}
+
+function compactMatchedDecisionForStorage(match: MatchedDecision): MatchedDecision {
+  return {
+    decisionId: match.decisionId,
+    ...(match.decisionRevision !== undefined ? { decisionRevision: match.decisionRevision } : {}),
+    decisionTitle: sanitizeBoundedText(match.decisionTitle, 160),
+    domain: match.domain,
+    severity: match.severity,
+    matchType: match.matchType,
+    confidenceScore: match.confidenceScore,
+    matchedTopicTerms: compactStringList(match.matchedTopicTerms, 10, 80),
+    matchedForbiddenTerms: compactStringList(match.matchedForbiddenTerms, 10, 80),
+    missingRequiredTerms: compactStringList(match.missingRequiredTerms, 10, 80),
+    reason: sanitizeBoundedText(match.reason, 320),
+    ...(Array.isArray(match.findings)
+      ? { findings: match.findings.slice(0, 3).map(compactFindingForStorage) }
+      : {}),
+    ...(match.confluenceUrl !== undefined ? { confluenceUrl: match.confluenceUrl } : {}),
+    ...(match.confluencePageId !== undefined ? { confluencePageId: match.confluencePageId } : {}),
+    ...(match.ownerAccountId !== undefined ? { ownerAccountId: match.ownerAccountId } : {}),
+    ...(match.ownerDisplayName !== undefined
+      ? { ownerDisplayName: sanitizeBoundedText(match.ownerDisplayName, 128) }
+      : {}),
+  };
+}
+
+export function compactScanForStorage(
+  scan: ScanResult,
+  maxBytes = DEFAULT_MAX_SCAN_BYTES,
+): ScanResult {
+  const normalizedKey = scan.issueKey.trim().toUpperCase();
+  const sourceMatches = Array.isArray(scan.matchedDecisions) ? scan.matchedDecisions : [];
+  const totalFindingCount = scan.totalFindingCount ?? sourceMatches.length;
+  const compacted = sourceMatches
+    .slice(0, MAX_STORED_FINDINGS)
+    .map(compactMatchedDecisionForStorage);
+  const activeExceptionIds = [...new Set(scan.activeExceptionIds ?? [])].slice(
+    0,
+    MAX_STORED_EXCEPTIONS,
+  );
+
+  let candidate: ScanResult = {
+    issueKey: normalizedKey,
+    ...(scan.issueId !== undefined ? { issueId: scan.issueId } : {}),
+    ...(scan.issueUpdatedAt !== undefined ? { issueUpdatedAt: scan.issueUpdatedAt } : {}),
+    ...(scan.issueSummary !== undefined
+      ? { issueSummary: sanitizeBoundedText(scan.issueSummary, 200) }
+      : {}),
+    status: scan.status,
+    ...(scan.exceptionState !== undefined ? { exceptionState: scan.exceptionState } : {}),
+    matchedDecisions: compacted,
+    activeExceptionIds,
+    exceptions: [],
+    graphContext: {
+      available: false,
+      source: 'REST_FALLBACK',
+      echoOk: false,
+      relatedPages: [],
+      relatedIssues: [],
+      teams: [],
+      pageOwners: [],
+      queriedAt: scan.scannedAt,
+    },
+    evaluatedDecisionCount: scan.evaluatedDecisionCount,
+    totalFindingCount,
+    findingsTruncated: totalFindingCount > compacted.length,
+    ...(scan.registryVersion !== undefined ? { registryVersion: scan.registryVersion } : {}),
+    ...(scan.reviewFingerprint !== undefined ? { reviewFingerprint: scan.reviewFingerprint } : {}),
+    ...(scan.evaluatorVersion !== undefined ? { evaluatorVersion: scan.evaluatorVersion } : {}),
+    scannedAt: scan.scannedAt,
+    triggeredBy: scan.triggeredBy,
+  };
+
+  const byteLimit = Math.max(0, maxBytes);
+  while (
+    candidate.matchedDecisions.length > 0 &&
+    Buffer.byteLength(JSON.stringify(candidate), 'utf8') > byteLimit
+  ) {
+    candidate = {
+      ...candidate,
+      matchedDecisions: candidate.matchedDecisions.slice(0, candidate.matchedDecisions.length - 1),
+      findingsTruncated: true,
+    };
+  }
+
+  return candidate;
+}
+
 export async function saveScanResult(scan: ScanResult, audit?: AuditInput): Promise<boolean> {
   const normalizedKey = scan.issueKey.trim().toUpperCase();
   if (!isValidIssueKey(normalizedKey)) {
@@ -373,6 +526,7 @@ export async function saveScanResult(scan: ScanResult, audit?: AuditInput): Prom
   const updatedAt = Date.parse(scan.issueUpdatedAt ?? '');
   if (!Number.isFinite(updatedAt)) return false;
 
+  const compactedScan = compactScanForStorage({ ...scan, issueKey: normalizedKey });
   const key = `${SCAN_PREFIX}${normalizedKey}`;
   const token = new Date(updatedAt).toISOString();
   const states = kvs.entity<GovernanceState>(GOVERNANCE_STATE_ENTITY);
@@ -404,7 +558,7 @@ export async function saveScanResult(scan: ScanResult, audit?: AuditInput): Prom
         entityName: GOVERNANCE_STATE_ENTITY,
         conditions: sameStateCondition(previous),
       })
-      .set(`result:${normalizedKey}`, { ...scan, issueKey: normalizedKey });
+      .set(`result:${normalizedKey}`, compactedScan);
     if (audit) addAuditToTransaction(transaction, audit);
     try {
       await transaction.execute();

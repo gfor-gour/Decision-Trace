@@ -94,6 +94,7 @@ export async function handler(
         keywords: d.keywords,
         forbiddenTerms: d.forbiddenTerms,
         requiredTerms: d.requiredTerms,
+        ...(d.requiredControlGroups?.length ? { requiredControlGroups: d.requiredControlGroups } : {}),
         requiredControlMode: d.requiredControlMode ?? 'ALL',
         ownerAccountId: d.ownerAccountId,
         ownerDisplayName: d.ownerDisplayName,

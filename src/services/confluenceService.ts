@@ -77,10 +77,22 @@ export async function canViewConfluencePage(pageId: string): Promise<boolean> {
   throw new Error('Confluence policy visibility could not be verified.');
 }
 
-export async function listVisibleConfluencePageIds(pageIds: string[]): Promise<Set<string>> {
+export interface ConfluenceVisibilityResult {
+  visibleIds: Set<string>;
+  restricted: boolean;
+  reason?: string;
+}
+
+class ConfluenceAuthorizationError extends Error {}
+
+export async function listVisibleConfluencePageIdsDetailed(
+  pageIds: string[]
+): Promise<ConfluenceVisibilityResult> {
   const requested = [...new Set(pageIds.filter(isValidConfluencePageId).map((id) => id.trim()))];
-  const visible = new Set<string>();
-  if (requested.length === 0) return visible;
+  const visibleIds = new Set<string>();
+  if (requested.length === 0) {
+    return { visibleIds, restricted: false };
+  }
   const batchSize = 25;
 
   try {
@@ -99,11 +111,23 @@ export async function listVisibleConfluencePageIds(pageIds: string[]): Promise<S
           headers: { Accept: 'application/json' },
         });
         if (!response.ok) {
-          if (response.status === 401 || response.status === 403 || response.status === 404) {
+          if (response.status === 401) {
+            console.error(
+              '[confluenceService] Confluence visibility check returned HTTP 401; Confluence re-authorization required.'
+            );
+            throw new ConfluenceAuthorizationError(
+              'Confluence authorization failed (HTTP 401). Re-authorize Confluence access before relying on policy checks.'
+            );
+          }
+          if (response.status === 403 || response.status === 404) {
             console.warn(
               `[confluenceService] Confluence visibility check returned HTTP ${response.status}; hiding Confluence-linked policies for this viewer.`
             );
-            return new Set<string>();
+            return {
+              visibleIds: new Set<string>(),
+              restricted: true,
+              reason: `Confluence returned HTTP ${response.status}; Confluence-linked policies were excluded for this viewer.`,
+            };
           }
           throw new Error(`Confluence returned HTTP ${response.status}`);
         }
@@ -111,11 +135,11 @@ export async function listVisibleConfluencePageIds(pageIds: string[]): Promise<S
         if (!Array.isArray(data.results)) throw new Error('Confluence returned an invalid page list');
         for (const page of data.results) {
           const id = String(page.id);
-          if (batch.has(id)) visible.add(id);
+          if (batch.has(id)) visibleIds.add(id);
         }
 
         const next = data._links?.next ?? /<([^>]+)>\s*;\s*rel="next"/i.exec(response.headers.get('Link') ?? '')?.[1];
-        if (!next || batchIds.every((id) => visible.has(id))) break;
+        if (!next || batchIds.every((id) => visibleIds.has(id))) break;
         const nextCursor = new URL(next, 'https://localhost').searchParams.get('cursor');
         if (!nextCursor || cursors.has(nextCursor) || cursors.size >= batchSize) {
           throw new Error('Confluence returned incomplete pagination');
@@ -124,11 +148,18 @@ export async function listVisibleConfluencePageIds(pageIds: string[]): Promise<S
         cursor = nextCursor;
       }
     }
-    return visible;
+    return { visibleIds, restricted: visibleIds.size < requested.length };
   } catch (error) {
+    if (error instanceof ConfluenceAuthorizationError) {
+      throw error;
+    }
     console.error('[confluenceService] Bulk policy visibility check unavailable', error);
     throw new Error('Confluence policy visibility could not be verified.');
   }
+}
+
+export async function listVisibleConfluencePageIds(pageIds: string[]): Promise<Set<string>> {
+  return (await listVisibleConfluencePageIdsDetailed(pageIds)).visibleIds;
 }
 
 export async function fetchConfluencePageById(

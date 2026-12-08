@@ -1,6 +1,11 @@
 import Resolver from '@forge/resolver';
 import { listRecentConfluencePages, type ConfluencePageSummary } from '../services/confluenceService';
-import { evaluateTextAgainstDecisions, isEvaluableDecision, recomputeScanStatus } from '../services/decisionEngine';
+import {
+  evaluateTextAgainstDecisions,
+  isEvaluableDecision,
+  recomputeScanStatus,
+  sanitizeDraftForEvaluation,
+} from '../services/decisionEngine';
 import { reviewExceptionForIssue, withdrawExceptionForIssue } from '../services/exceptionWorkflow';
 import {
   canManagePolicies,
@@ -9,7 +14,7 @@ import {
   canWithdrawException,
   GovernanceError,
   governanceErrorMessage,
-  listVisibleDecisions,
+  listVisibleDecisionsWithCoverage,
   requireJiraUser,
   requirePolicyAdministrator,
   requireProjectVisibility,
@@ -23,6 +28,7 @@ import {
   fetchGovernanceGraphOverview,
 } from '../services/teamworkGraphService';
 import {
+  getCurrentExceptions,
   getDecision,
   getRegistryVersion,
   isValidConfluencePageId,
@@ -41,6 +47,7 @@ import type {
   DecisionRecord,
   ExceptionRecord,
   MatchedDecision,
+  ScanFreshness,
   ScanResult,
   ScanStatus,
   TeamworkGraphSummary,
@@ -70,6 +77,8 @@ export interface DashboardResponse {
   canManagePolicies?: boolean;
   canResolveExceptionIds?: string[];
   withdrawableExceptionIds?: string[];
+  coverageNote?: string;
+  staleScanCount?: number;
   mcpStatus: McpStatusSummary;
   error?: string;
 }
@@ -80,6 +89,7 @@ export interface SimulationResponse {
   evaluatedDecisionCount?: number;
   matchedDecisions?: MatchedDecision[];
   graphContext?: TeamworkGraphSummary;
+  coverageNote?: string;
   error?: string;
 }
 
@@ -116,14 +126,15 @@ resolver.define('getDashboardData', async (req): Promise<DashboardResponse> => {
     const projectKey = getProjectKey(ctx);
     await requireProjectVisibility(projectKey);
     const registryVersion = await getRegistryVersion();
-    const [currentUser, administrator, decisions, visibleIssues, confluencePages, registryAudit] = await Promise.all([
+    const [currentUser, administrator, decisionVisibility, visibleIssues, confluencePages, registryAudit] = await Promise.all([
       requireJiraUser(),
       canManagePolicies(),
-      listVisibleDecisions(true),
+      listVisibleDecisionsWithCoverage(true),
       fetchRecentProjectIssues(projectKey, PROJECT_DASHBOARD_ISSUE_LIMIT),
       listRecentConfluencePages(20, sanitizeBoundedText(payload.spaceKey, 100) || undefined),
       listAuditEvents(40),
     ]);
+    const { decisions, coverageNote } = decisionVisibility;
 
     const visibleDecisions = new Map(decisions.map((decision) => [decision.id, decision]));
     const visibleActiveDecisions = decisions.filter((decision) => decision.status === 'ACTIVE');
@@ -138,8 +149,37 @@ resolver.define('getDashboardData', async (req): Promise<DashboardResponse> => {
       fetchGovernanceGraphOverview(visibleActiveDecisions, ctx.cloudId, ctx.installContext),
     ]);
 
-    const exceptions = exceptionLists.flat()
-      .filter((exception) => visibleDecisions.has(exception.decisionId))
+    const activeCount = decisions.filter(isEvaluableDecision).length;
+    const candidateScans = cachedScans.filter((scan) => {
+      const issue = visibleByKey.get(scan.issueKey);
+      return Boolean(
+        issue &&
+        scan.issueId === issue.id &&
+        scan.matchedDecisions.every((match) => visibleDecisions.has(match.decisionId))
+      );
+    });
+
+    const currentExceptionsByScan = await Promise.all(
+      candidateScans.map((scan) =>
+        getCurrentExceptions(scan.issueKey, scan.reviewFingerprint, scan.matchedDecisions)
+      )
+    );
+
+    const exceptionsById = new Map<string, ExceptionRecord>();
+    for (const exception of exceptionLists.flat()) {
+      if (visibleDecisions.has(exception.decisionId)) {
+        exceptionsById.set(exception.id, exception);
+      }
+    }
+    for (const currentList of currentExceptionsByScan) {
+      for (const exception of currentList) {
+        if (visibleDecisions.has(exception.decisionId)) {
+          exceptionsById.set(exception.id, exception);
+        }
+      }
+    }
+
+    const exceptions = [...exceptionsById.values()]
       .sort((left, right) => right.createdAt.localeCompare(left.createdAt));
     const exceptionsByIssue = new Map<string, ExceptionRecord[]>();
     for (const exception of exceptions) {
@@ -148,31 +188,52 @@ resolver.define('getDashboardData', async (req): Promise<DashboardResponse> => {
       exceptionsByIssue.set(exception.issueKey, list);
     }
 
-    const activeCount = decisions.filter(isEvaluableDecision).length;
-    const validScans = cachedScans.filter((scan) => {
-      const issue = visibleByKey.get(scan.issueKey);
-      return Boolean(
-        issue &&
-        scan.issueId === issue.id &&
-        scan.registryVersion === registryVersion &&
-        scan.reviewFingerprint === issue.reviewFingerprint &&
-        scan.evaluatedDecisionCount === activeCount &&
-        scan.matchedDecisions.every((match) => visibleDecisions.has(match.decisionId))
-      );
+    // Recompute CURRENT scan status from direct current-exception lookups while preserving stale scans explicitly.
+    const scans = candidateScans.map((scan, index): ScanResult => {
+      const issue = visibleByKey.get(scan.issueKey)!;
+      const issueExceptions = exceptionsByIssue.get(scan.issueKey) ?? [];
+      const currentExceptionsForScan = currentExceptionsByScan[index] ?? [];
+      const { staleReason: _previousStaleReason, ...scanBase } = scan;
+
+      let freshness: ScanFreshness = 'CURRENT';
+      let staleReason: string | undefined;
+      if (scan.reviewFingerprint !== issue.reviewFingerprint) {
+        freshness = 'STALE_ISSUE';
+        staleReason = 'Issue content changed since last check — recheck needed.';
+      } else if (scan.registryVersion !== registryVersion || scan.evaluatedDecisionCount !== activeCount) {
+        freshness = 'STALE_POLICY';
+        staleReason = 'Active policies changed since last check — recheck needed.';
+      }
+
+      if (freshness === 'CURRENT') {
+        const status = scan.status === 'UNSCANNED'
+          ? { status: scan.status, exceptionState: scan.exceptionState, activeExceptionIds: [] }
+          : recomputeScanStatus(scan.matchedDecisions, currentExceptionsForScan, {
+            issueKey: scan.issueKey,
+            reviewFingerprint: scan.reviewFingerprint,
+            evaluatedDecisionCount: scan.evaluatedDecisionCount,
+          });
+        return {
+          ...scanBase,
+          ...status,
+          freshness,
+          graphContext,
+          exceptions: issueExceptions,
+        };
+      }
+
+      return {
+        ...scanBase,
+        freshness,
+        staleReason,
+        graphContext,
+        exceptions: issueExceptions,
+      };
     });
 
-    // Recompute scan status locally from already-loaded issue exceptions (avoids extra KVS fan-out).
-    const scans = validScans.map((scan) => {
-      const issueExceptions = exceptionsByIssue.get(scan.issueKey) ?? [];
-      const status = scan.status === 'UNSCANNED'
-        ? { status: scan.status, exceptionState: scan.exceptionState, activeExceptionIds: [] }
-        : recomputeScanStatus(scan.matchedDecisions, issueExceptions, {
-          issueKey: scan.issueKey,
-          reviewFingerprint: scan.reviewFingerprint,
-          evaluatedDecisionCount: scan.evaluatedDecisionCount,
-        });
-      return { ...scan, ...status, graphContext, exceptions: issueExceptions };
-    });
+    const staleScanCount = scans.filter(
+      (scan) => scan.freshness === 'STALE_POLICY' || scan.freshness === 'STALE_ISSUE'
+    ).length;
 
     const nowMs = Date.now();
     const canResolveExceptionIds = exceptions.filter((exception) => {
@@ -225,6 +286,8 @@ resolver.define('getDashboardData', async (req): Promise<DashboardResponse> => {
       canManagePolicies: administrator,
       canResolveExceptionIds,
       withdrawableExceptionIds,
+      ...(coverageNote ? { coverageNote } : {}),
+      staleScanCount,
       mcpStatus: MCP_STATUS,
     };
   } catch (error) {
@@ -424,14 +487,19 @@ resolver.define('simulatePrePrDriftCheck', async (req): Promise<SimulationRespon
 
   try {
     await Promise.all([requireJiraUser(), requireProjectVisibility(getProjectKey(ctx))]);
-    const decisions = await listVisibleDecisions();
-    const evaluation = evaluateTextAgainstDecisions({ targetLabel: 'Pre-PR Drift Simulator', text: specText, decisions });
+    const { decisions, coverageNote } = await listVisibleDecisionsWithCoverage();
+    const evaluation = evaluateTextAgainstDecisions({
+      targetLabel: 'Pre-PR Drift Simulator',
+      text: sanitizeDraftForEvaluation(specText),
+      decisions,
+    });
     const findings = await enrichPolicyFindings(evaluation.matchedDecisions, ctx);
 
     return {
       ok: true,
       status: evaluation.status,
       evaluatedDecisionCount: evaluation.evaluatedDecisionCount,
+      ...(coverageNote ? { coverageNote } : {}),
       ...findings,
     };
   } catch (error) {

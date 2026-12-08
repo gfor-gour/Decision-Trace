@@ -8,6 +8,8 @@ import type {
   TeamworkGraphSummary,
 } from '../types';
 
+export const EVALUATOR_VERSION = '2.0.0';
+
 interface ReviewScope {
   issueKey?: string;
   reviewFingerprint?: string;
@@ -17,6 +19,8 @@ interface ReviewScope {
 export interface EvaluationInput extends ReviewScope {
   targetLabel: string;
   text: string;
+  /** Optional surrounding context (such as a linked Jira issue) used only for topic scope matching. */
+  scopeContextText?: string;
   decisions: DecisionRecord[];
   exceptions?: ExceptionRecord[];
   graphContext?: TeamworkGraphSummary;
@@ -28,6 +32,85 @@ export interface EvaluationOutput {
   matchedDecisions: MatchedDecision[];
   evaluatedDecisionCount: number;
   activeExceptionIds: string[];
+}
+
+const DIFF_META_LINE_RE =
+  /^(?:index [0-9a-f]+\.\.[0-9a-f]+|old mode \d+|new mode \d+|deleted file mode \d+|new file mode \d+|similarity index \d+%|rename from |rename to |Binary files |\\ No newline at end of file)/;
+const DIFF_HUNK_LINE_RE = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@(.*)$/;
+
+/**
+ * Sanitizes draft or unified-diff text prior to control evaluation.
+ * Plain prose and markdown bullet lists are returned intact; unified git diffs
+ * drop removed (`-`) lines and strip the leading `+` on added lines so deleted
+ * code can never satisfy required controls.
+ */
+export function sanitizeDraftForEvaluation(rawText: string): string {
+  if (!rawText) return rawText;
+
+  const hasGitDiffHeader = /^diff --git /m.test(rawText);
+  const hasHunkHeader = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/m.test(rawText);
+  const hasUnifiedFileHeaders = /^--- \S/m.test(rawText) && /^\+\+\+ \S/m.test(rawText);
+
+  if (!hasGitDiffHeader && !hasHunkHeader && !hasUnifiedFileHeaders) {
+    return rawText;
+  }
+
+  const lines = rawText.split(/\r?\n/);
+  const output: string[] = [];
+  let inDiff = false;
+  let inFence = false;
+
+  for (const line of lines) {
+    if (/^```/.test(line.trim())) {
+      if (inFence) {
+        inFence = false;
+        inDiff = false;
+      } else {
+        inFence = true;
+      }
+      continue;
+    }
+
+    if (/^diff --git /.test(line)) {
+      inDiff = true;
+      continue;
+    }
+
+    if (/^--- \S/.test(line)) {
+      inDiff = true;
+      continue;
+    }
+
+    if (/^\+\+\+ \S/.test(line)) {
+      inDiff = true;
+      if (!/^\+\+\+ \/dev\/null(?:\s|$)/.test(line)) {
+        const pathText = line.replace(/^\+\+\+\s+(?:b\/)?/, '').trim();
+        if (pathText) output.push(pathText);
+      }
+      continue;
+    }
+
+    const hunkMatch = DIFF_HUNK_LINE_RE.exec(line);
+    if (hunkMatch) {
+      inDiff = true;
+      const trailingContext = hunkMatch[1]?.trim();
+      if (trailingContext) output.push(trailingContext);
+      continue;
+    }
+
+    if (inDiff) {
+      if (DIFF_META_LINE_RE.test(line)) continue;
+      if (line.startsWith('-')) continue;
+      if (line.startsWith('+')) {
+        output.push(line.slice(1));
+        continue;
+      }
+    }
+
+    output.push(line);
+  }
+
+  return output.join('\n');
 }
 
 const HIGH_SPECIFICITY_TOPICS = new Set([
@@ -232,8 +315,50 @@ const SEVERITY_RANK: Record<DecisionRecord['severity'], number> = {
   LOW: 1,
 };
 
-function evaluateDecision(text: string, decision: DecisionRecord): MatchedDecision | undefined {
-  const matchedTopicTerms = decision.keywords.filter((term) => textMatchesTerm(text, term));
+function normalizeGroupList(groups?: string[][]): string[][] {
+  if (!Array.isArray(groups)) return [];
+  return groups
+    .map((group) =>
+      Array.isArray(group)
+        ? [...new Set(group.map((term) => term.trim()).filter((term) => term.length > 0))]
+        : []
+    )
+    .filter((group) => group.length > 0);
+}
+
+function resolveRequiredControlGroups(decision: DecisionRecord): string[][] {
+  const normalizedTerms = decision.requiredTerms.map((term) => term.trim()).filter(Boolean);
+  const explicitGroups = normalizeGroupList(decision.requiredControlGroups);
+
+  if (explicitGroups.length > 0) {
+    const hasMultiTermGroup = explicitGroups.some((group) => group.length > 1);
+    if (normalizedTerms.length === 0) {
+      return hasMultiTermGroup ? explicitGroups : [];
+    }
+    const groupTermSet = new Set(explicitGroups.flat().map((term) => term.toLowerCase()));
+    const requiredTermSet = new Set(normalizedTerms.map((term) => term.toLowerCase()));
+    const matchesRequiredTerms =
+      groupTermSet.size === requiredTermSet.size &&
+      [...requiredTermSet].every((term) => groupTermSet.has(term));
+    if (matchesRequiredTerms) {
+      return explicitGroups;
+    }
+  }
+
+  if (normalizedTerms.length === 0) return [];
+  if (decision.requiredControlMode === 'ANY') {
+    return [normalizedTerms];
+  }
+  return normalizedTerms.map((term) => [term]);
+}
+
+function evaluateDecision(
+  text: string,
+  decision: DecisionRecord,
+  scopeContextText?: string
+): MatchedDecision | undefined {
+  const scopeText = scopeContextText?.trim() ? `${scopeContextText}\n${text}` : text;
+  const matchedTopicTerms = decision.keywords.filter((term) => textMatchesTerm(scopeText, term));
   const hasHighSpecificityTopic = matchedTopicTerms.some((term) => HIGH_SPECIFICITY_TOPICS.has(term.toLowerCase()));
   const globalPolicy = decision.keywords.length === 0;
   const touchesScope = globalPolicy || matchedTopicTerms.length >= 2 || hasHighSpecificityTopic ||
@@ -244,8 +369,9 @@ function evaluateDecision(text: string, decision: DecisionRecord): MatchedDecisi
   const negatedRequiredTerms: string[] = [];
   const bypassEvidence: string[] = [];
   const missingRequiredTerms: string[] = [];
-  const alternativesAllowed = decision.requiredControlMode === 'ANY';
-  let satisfiedAlternative = false;
+  const missingGroupLabels: string[] = [];
+  const controlGroups = resolveRequiredControlGroups(decision);
+  const isSingleAlternativeGroup = controlGroups.length === 1 && controlGroups[0]!.length > 1;
 
   for (const term of decision.forbiddenTerms) {
     const normalizedTerm = term.trim().toLowerCase();
@@ -268,15 +394,31 @@ function evaluateDecision(text: string, decision: DecisionRecord): MatchedDecisi
   }
 
   if (globalPolicy || matchedTopicTerms.length > 0) {
-    for (const term of decision.requiredTerms) {
-      const bypass = findBypassEvidence(text, term);
-      if (bypass) {
-        negatedRequiredTerms.push(term);
-        bypassEvidence.push(bypass);
-      } else if (textMatchesTerm(text, term)) {
-        satisfiedAlternative = true;
-      } else if (touchesScope) {
-        missingRequiredTerms.push(term);
+    for (const group of controlGroups) {
+      const groupNegated: string[] = [];
+      const groupBypassEvidence: string[] = [];
+      let groupSatisfied = false;
+
+      for (const term of group) {
+        const bypass = findBypassEvidence(text, term);
+        if (bypass) {
+          groupNegated.push(term);
+          groupBypassEvidence.push(bypass);
+        } else if (textMatchesTerm(text, term)) {
+          groupSatisfied = true;
+        }
+      }
+
+      if (!groupSatisfied) {
+        if (groupNegated.length > 0) {
+          negatedRequiredTerms.push(...groupNegated);
+          bypassEvidence.push(...groupBypassEvidence);
+        } else if (touchesScope) {
+          missingRequiredTerms.push(...group);
+          missingGroupLabels.push(
+            group.length === 1 ? group[0]! : 'one of (' + group.join(', ') + ')'
+          );
+        }
       }
     }
   }
@@ -291,14 +433,14 @@ function evaluateDecision(text: string, decision: DecisionRecord): MatchedDecisi
       reason: 'Detected prohibited terms: ' + matchedForbiddenTerms.join(', ') + '.',
     });
   }
-  if (negatedRequiredTerms.length > 0 && !(alternativesAllowed && satisfiedAlternative)) {
+  if (negatedRequiredTerms.length > 0) {
     confidenceScore = Math.max(confidenceScore, Math.min(98, 86 + negatedRequiredTerms.length * 5));
     findings.push({
       matchType: 'NEGATED_GUARDRAIL',
       terms: negatedRequiredTerms,
       evidence: bypassEvidence,
-      reason: alternativesAllowed
-        ? negatedRequiredTerms.length === decision.requiredTerms.length
+      reason: isSingleAlternativeGroup
+        ? negatedRequiredTerms.length === controlGroups[0]!.length
           ? 'The work explicitly defers or disables every accepted control: ' + negatedRequiredTerms.join(', ') + '.'
           : 'The work explicitly defers or disables an accepted control without specifying an alternative: ' +
             negatedRequiredTerms.join(', ') +
@@ -306,15 +448,15 @@ function evaluateDecision(text: string, decision: DecisionRecord): MatchedDecisi
         : 'The work explicitly defers or disables required controls: ' + negatedRequiredTerms.join(', ') + '.',
     });
   }
-  if (missingRequiredTerms.length > 0 && !(alternativesAllowed && satisfiedAlternative)) {
+  if (missingRequiredTerms.length > 0) {
     confidenceScore = Math.max(confidenceScore, Math.min(84, 70 + matchedTopicTerms.length * 4));
     findings.push({
       matchType: 'MISSING_REQUIRED_GUARDRAIL',
       terms: missingRequiredTerms,
       evidence: [],
-      reason: alternativesAllowed
-        ? 'The work needs at least one accepted control: ' + decision.requiredTerms.join(', ') + '.'
-        : 'The work does not describe required controls: ' + missingRequiredTerms.join(', ') + '.',
+      reason: isSingleAlternativeGroup
+        ? 'The work needs at least one accepted control: ' + controlGroups[0]!.join(', ') + '.'
+        : 'The work does not describe required controls: ' + missingGroupLabels.join(', ') + '.',
     });
   }
 
@@ -333,7 +475,7 @@ function evaluateDecision(text: string, decision: DecisionRecord): MatchedDecisi
     confidenceScore,
     matchedTopicTerms,
     matchedForbiddenTerms,
-    missingRequiredTerms: alternativesAllowed && satisfiedAlternative ? [] : missingRequiredTerms,
+    missingRequiredTerms,
     reason: combinedReasons + ' Policy: ' + decision.constraintSummary,
     findings,
     confluenceUrl: decision.confluenceUrl,
@@ -357,7 +499,7 @@ export function evaluateTextAgainstDecisions(input: EvaluationInput): Evaluation
   }
 
   const matchedDecisions = activeDecisions.flatMap((decision) => {
-    const finding = evaluateDecision(text, decision);
+    const finding = evaluateDecision(text, decision, input.scopeContextText);
     return finding ? [finding] : [];
   });
   matchedDecisions.sort(
@@ -378,5 +520,10 @@ export function evaluateTextAgainstDecisions(input: EvaluationInput): Evaluation
 }
 
 export function isEvaluableDecision(decision: DecisionRecord): boolean {
-  return decision.status === 'ACTIVE' && (decision.forbiddenTerms.length > 0 || decision.requiredTerms.length > 0);
+  return (
+    decision.status === 'ACTIVE' &&
+    (decision.forbiddenTerms.length > 0 ||
+      decision.requiredTerms.length > 0 ||
+      resolveRequiredControlGroups(decision).length > 0)
+  );
 }

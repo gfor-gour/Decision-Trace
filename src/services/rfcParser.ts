@@ -6,6 +6,7 @@ export interface ParsedDecisionDraft {
   keywords: string[];
   forbiddenTerms: string[];
   requiredTerms: string[];
+  requiredControlGroups?: string[][];
   requiredControlMode: RequiredControlMode;
   domain: DecisionDomain;
   severity: DecisionSeverity;
@@ -315,6 +316,20 @@ function matchAllowlist(text: string, allowlist: ReadonlyArray<string>): string[
   return allowlist.filter((term) => matchesTermBoundary(text, term));
 }
 
+const NEGATIVE_MODALITY_RE =
+  /\b(?:must\s+(?:not|never)|shall\s+(?:not|never)|mustn['’]t|never|prohibited|forbidden|do\s+not|don['’]t|disallowed|banned)\b/i;
+
+const POSITIVE_MODALITY_RE =
+  /\b(?:must(?!\s+(?:not|never)\b)|shall(?!\s+(?:not|never)\b)|required|mandatory|encrypted)\b/i;
+
+const DIRECT_NEGATION_BEFORE_RE =
+  /\b(?:not|never|without|no)\s+(?:(?:a|an|the|any|use|using|via|with|in)\s+){0,2}$/i;
+
+const OR_CONNECTOR_BETWEEN_RE =
+  /^(?:\s*,\s*|\s+)or\s+(?:(?:in|with|via|by|using|through|a|an|the)\s+){0,2}$/i;
+
+const COMMA_BETWEEN_RE = /^\s*,\s*$/;
+
 const FREEFORM_REQUIRED_OVERLAPS: ReadonlyArray<readonly [specific: string, redundant: string]> = [
   ['aes-256-gcm', 'aes-256'],
   ['encrypted at rest', 'encryption'],
@@ -322,35 +337,178 @@ const FREEFORM_REQUIRED_OVERLAPS: ReadonlyArray<readonly [specific: string, redu
   ['tokenization', 'tokenized'],
 ];
 
-function deduplicateFreeformRequiredTerms(requiredSet: Set<string>): void {
-  for (const [specific, redundant] of FREEFORM_REQUIRED_OVERLAPS) {
-    if (requiredSet.has(specific)) {
-      requiredSet.delete(redundant);
-    }
-  }
+interface TermSpanMatch {
+  term: string;
+  start: number;
+  end: number;
 }
 
-function connectsControlsWithOr(sentences: string[], requiredTerms: string[]): boolean {
-  if (requiredTerms.length < 2) return false;
-  const patterns = requiredTerms
-    .map(buildTermPattern)
-    .filter((pattern): pattern is string => Boolean(pattern));
-  const orConnector = '(?:\\s*,\\s*|\\s+)or\\s+(?:(?:in|with|via|by|a|an|the)\\s+)?';
+function splitSentenceIntoClauses(sentence: string): string[] {
+  const initialParts = sentence
+    .split(/;|,\s*(?:but|while|however|whereas)\b/i)
+    .map((part) => part.trim())
+    .filter(Boolean);
 
-  for (let i = 0; i < patterns.length; i += 1) {
-    const first = patterns[i];
-    if (!first) continue;
-    for (let j = i + 1; j < patterns.length; j += 1) {
-      const second = patterns[j];
-      if (!second) continue;
-      const forward = new RegExp(`(?<!${TERM_BOUNDARY})${first}${orConnector}${second}(?!${TERM_BOUNDARY})`, 'iu');
-      const reverse = new RegExp(`(?<!${TERM_BOUNDARY})${second}${orConnector}${first}(?!${TERM_BOUNDARY})`, 'iu');
-      if (sentences.some((sentence) => forward.test(sentence) || reverse.test(sentence))) {
-        return true;
-      }
+  const clauses: string[] = [];
+  for (const part of initialParts) {
+    if (POSITIVE_MODALITY_RE.test(part) && NEGATIVE_MODALITY_RE.test(part)) {
+      const subClauses = part
+        .split(/,?\s+\band\b\s+/i)
+        .map((sub) => sub.trim())
+        .filter(Boolean);
+      clauses.push(...subClauses);
+    } else {
+      clauses.push(part);
     }
   }
-  return false;
+  return clauses;
+}
+
+function findOrderedAllowlistMatches(
+  text: string,
+  allowlist: ReadonlyArray<string>
+): TermSpanMatch[] {
+  const rawMatches: TermSpanMatch[] = [];
+  for (const term of allowlist) {
+    const pattern = buildTermPattern(term);
+    if (!pattern) continue;
+    const regex = new RegExp(`(?<!${TERM_BOUNDARY})${pattern}(?!${TERM_BOUNDARY})`, 'giu');
+    for (const match of text.matchAll(regex)) {
+      if (match.index === undefined) continue;
+      rawMatches.push({
+        term,
+        start: match.index,
+        end: match.index + match[0].length,
+      });
+    }
+  }
+
+  rawMatches.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start));
+
+  const kept: TermSpanMatch[] = [];
+  for (const candidate of rawMatches) {
+    const containedInPrevious = kept.some(
+      (existing) => candidate.start >= existing.start && candidate.end <= existing.end
+    );
+    if (!containedInPrevious) {
+      kept.push(candidate);
+    }
+  }
+  return kept;
+}
+
+function extractPositiveControlGroups(
+  clause: string,
+  forbiddenSet: ReadonlySet<string>
+): string[][] {
+  const ordered = findOrderedAllowlistMatches(clause, KNOWN_REQUIRED_GUARDRAILS).filter((match) => {
+    if (forbiddenSet.has(match.term)) return false;
+    const prefix = clause.slice(Math.max(0, match.start - 40), match.start);
+    return !DIRECT_NEGATION_BEFORE_RE.test(prefix);
+  });
+
+  if (ordered.length === 0) return [];
+
+  const isOrChainComma = (index: number): boolean => {
+    for (let j = index; j < ordered.length - 1; j += 1) {
+      const current = ordered[j]!;
+      const next = ordered[j + 1]!;
+      if (next.start < current.end) return false;
+      const gap = clause.slice(current.end, next.start);
+      if (OR_CONNECTOR_BETWEEN_RE.test(gap)) return true;
+      if (!COMMA_BETWEEN_RE.test(gap)) return false;
+    }
+    return false;
+  };
+
+  const groups: string[][] = [[ordered[0]!.term]];
+  for (let i = 1; i < ordered.length; i += 1) {
+    const prev = ordered[i - 1]!;
+    const curr = ordered[i]!;
+    const between = curr.start >= prev.end ? clause.slice(prev.end, curr.start) : '';
+    const mergeIntoCurrent =
+      curr.start >= prev.end &&
+      (OR_CONNECTOR_BETWEEN_RE.test(between) ||
+        (COMMA_BETWEEN_RE.test(between) && isOrChainComma(i)));
+
+    if (mergeIntoCurrent) {
+      const activeGroup = groups[groups.length - 1]!;
+      if (!activeGroup.includes(curr.term)) {
+        activeGroup.push(curr.term);
+      }
+    } else {
+      groups.push([curr.term]);
+    }
+  }
+
+  return groups;
+}
+
+function deduplicateFreeformRequiredGroups(groups: string[][]): string[][] {
+  const allTerms = new Set(groups.flat());
+  const redundantTerms = new Set<string>();
+  for (const [specific, redundant] of FREEFORM_REQUIRED_OVERLAPS) {
+    if (allTerms.has(specific)) {
+      redundantTerms.add(redundant);
+    }
+  }
+  return groups
+    .map((group) => group.filter((term) => !redundantTerms.has(term)))
+    .filter((group) => group.length > 0);
+}
+
+function parseExplicitRequiredGroups(value: string | undefined): string[][] {
+  if (!value) return [];
+  const groups: string[][] = [];
+  for (const rawEntry of value.split(/[,;]/)) {
+    const trimmedEntry = rawEntry.trim();
+    if (!trimmedEntry) continue;
+    const parts = trimmedEntry
+      .split(/\s*\|\s*|\s+\bor\b\s+/i)
+      .map((s) => s.trim().toLowerCase())
+      .filter((s) => s.length >= 2 && !PLACEHOLDER_TERMS.has(s));
+    const uniqueGroup = [...new Set(parts)];
+    if (uniqueGroup.length > 0) {
+      groups.push(uniqueGroup);
+    }
+  }
+  return groups;
+}
+
+function normalizeAndCapControlGroups(
+  groups: string[][],
+  maxTerms = 12
+): { requiredTerms: string[]; requiredControlGroups?: string[][] } {
+  const seenGroupKeys = new Set<string>();
+  const seenTerms = new Set<string>();
+  const requiredTerms: string[] = [];
+  const normalizedGroups: string[][] = [];
+
+  for (const group of groups) {
+    const cleanedGroup: string[] = [];
+    for (const rawTerm of group) {
+      const term = rawTerm.trim().toLowerCase();
+      if (term.length < 2 || PLACEHOLDER_TERMS.has(term)) continue;
+      if (cleanedGroup.includes(term)) continue;
+      if (!seenTerms.has(term) && seenTerms.size >= maxTerms) continue;
+      if (!seenTerms.has(term)) {
+        seenTerms.add(term);
+        requiredTerms.push(term);
+      }
+      cleanedGroup.push(term);
+    }
+    if (cleanedGroup.length === 0) continue;
+    const key = cleanedGroup.join('\0');
+    if (!seenGroupKeys.has(key)) {
+      seenGroupKeys.add(key);
+      normalizedGroups.push(cleanedGroup);
+    }
+  }
+
+  return {
+    requiredTerms,
+    requiredControlGroups: normalizedGroups.length > 0 ? normalizedGroups : undefined,
+  };
 }
 
 export function parseConfluenceRfcToDecision(
@@ -368,23 +526,24 @@ export function parseConfluenceRfcToDecision(
   const explicitForbiddenField = extractLabeledField(plain, 'Forbidden(?: Terms| Patterns)?');
   const explicitForbidden = splitCsvTerms(explicitForbiddenField);
   const explicitRequiredField = extractLabeledField(plain, 'Required(?: Terms| Guardrails| Controls)?');
-  const explicitRequired = splitCsvTerms(explicitRequiredField);
   const explicitControlModeField = extractLabeledField(plain, 'Required Control Mode');
   const explicitSummary =
     extractLabeledField(plain, '(?:Constraint Summary|Decision Summary|Constraint|Rule)') ??
     extractLabeledField(plain, 'Decision');
 
   // 2. Derive constraint summary with non-empty fallback chain
-  const sentences = plain
+  const unlabeledSentences = plain
     .split(/(?<=[.!?])\s+|\n+/)
     .map((s) => s.trim())
     .filter(
       (s) =>
-        s.length >= 20 &&
+        s.length >= 10 &&
         !/^(domain|severity|keywords|forbidden(?: terms| patterns)?|required(?: terms| guardrails| controls| control mode)?|owner|status)\s*:/i.test(
           s
         )
     );
+
+  const sentences = unlabeledSentences.filter((s) => s.length >= 20);
 
   const normativeSentences = sentences.filter((s) =>
     /\b(must|never|prohibited|forbidden|mandatory|required|shall)\b/i.test(s)
@@ -401,44 +560,62 @@ export function parseConfluenceRfcToDecision(
   // 3. Populate forbidden & required guardrails:
   //    Respect explicit RFC fields verbatim (including explicit "None"); only fall back to prose heuristics when omitted.
   const forbiddenSet = new Set<string>(explicitForbidden);
-  const requiredSet = new Set<string>(explicitRequired);
+  const clauses = unlabeledSentences.flatMap(splitSentenceIntoClauses);
 
   if (explicitForbiddenField === undefined) {
-    for (const sentence of sentences) {
-      if (/\b(must not|never|prohibited|forbidden|do not|disallowed|banned)\b/i.test(sentence)) {
-        for (const term of matchAllowlist(sentence, KNOWN_FORBIDDEN_INDICATORS)) {
+    for (const clause of clauses) {
+      if (NEGATIVE_MODALITY_RE.test(clause)) {
+        for (const term of matchAllowlist(clause, KNOWN_FORBIDDEN_INDICATORS)) {
+          forbiddenSet.add(term);
+        }
+        for (const term of matchAllowlist(clause, KNOWN_REQUIRED_GUARDRAILS)) {
           forbiddenSet.add(term);
         }
       }
     }
   }
 
-  const requiredMatchedSentences: string[] = [];
-  if (explicitRequiredField === undefined) {
-    for (const sentence of sentences) {
-      if (/\b(must|required|mandatory|shall|encrypted)\b/i.test(sentence)) {
-        const matched = matchAllowlist(sentence, KNOWN_REQUIRED_GUARDRAILS);
-        if (matched.length > 0) {
-          requiredMatchedSentences.push(sentence);
-          for (const term of matched) {
-            requiredSet.add(term);
-          }
-        }
+  let rawRequiredGroups: string[][];
+  if (explicitRequiredField !== undefined) {
+    rawRequiredGroups = parseExplicitRequiredGroups(explicitRequiredField);
+  } else {
+    const proseGroups: string[][] = [];
+    for (const clause of clauses) {
+      if (NEGATIVE_MODALITY_RE.test(clause)) continue;
+      if (POSITIVE_MODALITY_RE.test(clause)) {
+        proseGroups.push(...extractPositiveControlGroups(clause, forbiddenSet));
       }
     }
-    deduplicateFreeformRequiredTerms(requiredSet);
+    rawRequiredGroups = deduplicateFreeformRequiredGroups(proseGroups);
   }
 
-  const requiredTerms = Array.from(requiredSet).slice(0, 12);
+  const initialNormalized = normalizeAndCapControlGroups(rawRequiredGroups, 12);
+  let finalGroups = initialNormalized.requiredControlGroups ?? [];
+  const hasMultiTermGroup = finalGroups.some((group) => group.length > 1);
   let requiredControlMode: RequiredControlMode = 'ALL';
+
   if (explicitControlModeField !== undefined) {
-    requiredControlMode = explicitControlModeField.toUpperCase() === 'ANY' ? 'ANY' : 'ALL';
-  } else if (
-    explicitRequiredField === undefined &&
-    connectsControlsWithOr(requiredMatchedSentences, requiredTerms)
-  ) {
+    const explicitMode: RequiredControlMode =
+      explicitControlModeField.toUpperCase() === 'ANY' ? 'ANY' : 'ALL';
+    if (explicitMode === 'ANY' && !hasMultiTermGroup) {
+      requiredControlMode = 'ANY';
+      finalGroups =
+        initialNormalized.requiredTerms.length > 0 ? [initialNormalized.requiredTerms] : [];
+    } else if (hasMultiTermGroup && finalGroups.length >= 2) {
+      requiredControlMode = 'ALL';
+    } else if (hasMultiTermGroup && finalGroups.length === 1) {
+      requiredControlMode = 'ANY';
+    } else {
+      requiredControlMode = explicitMode;
+    }
+  } else if (finalGroups.length === 1 && finalGroups[0]!.length > 1) {
     requiredControlMode = 'ANY';
+  } else {
+    requiredControlMode = 'ALL';
   }
+
+  const { requiredTerms, requiredControlGroups } = normalizeAndCapControlGroups(finalGroups, 12);
+  const requiredSet = new Set<string>(requiredTerms);
 
   // 4. Build topic keywords list using strict word-boundary allowlist matching
   const keywordSet = new Set<string>(explicitKeywords);
@@ -475,6 +652,7 @@ export function parseConfluenceRfcToDecision(
     keywords: Array.from(keywordSet).slice(0, 15),
     forbiddenTerms: Array.from(forbiddenSet).slice(0, 12),
     requiredTerms,
+    ...(requiredControlGroups ? { requiredControlGroups } : {}),
     requiredControlMode,
     domain,
     severity,

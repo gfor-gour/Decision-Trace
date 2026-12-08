@@ -1,7 +1,7 @@
-import { evaluateTextAgainstDecisions } from '../services/decisionEngine';
+import { evaluateTextAgainstDecisions, sanitizeDraftForEvaluation } from '../services/decisionEngine';
 import {
   governanceErrorMessage,
-  listVisibleDecisions,
+  listVisibleDecisionsWithCoverage,
   requireJiraUser,
 } from '../services/governanceAuthorization';
 import { scanJiraIssueForDrift } from '../services/scanOrchestrator';
@@ -58,15 +58,19 @@ function buildAdvisory(status: ScanStatus, exceptionState: ExceptionCoverageStat
 function buildRecommendedAction(
   advisory: DriftAdvisory,
   exceptionState: ExceptionCoverageState,
-  matchedDecisions: MatchedDecision[]
+  matchedDecisions: MatchedDecision[],
+  coverageNote?: string
 ): string {
   switch (advisory) {
     case 'NO_POLICIES':
       return 'Ask a policy maintainer to activate applicable decisions before relying on a drift check.';
     case 'UNAVAILABLE':
       return 'Retry the check with a readable Jira issue or a complete proposal.';
-    case 'NO_DRIFT':
-      return 'No drift found against the policies you can access. Follow your usual implementation and review process.';
+    case 'NO_DRIFT': {
+      const base =
+        'No drift found against the policies you can access. Follow your usual implementation and review process.';
+      return coverageNote ? `${base} ${coverageNote}` : base;
+    }
     case 'APPROVED_EXCEPTION':
       return 'Follow the approved exception and its compensating controls for the reviewed work and time period.';
     case 'REVIEW': {
@@ -80,13 +84,18 @@ function buildRecommendedAction(
 type CheckResult = Pick<
   CheckDecisionConflictsActionOutput,
   'status' | 'evaluatedDecisionCount' | 'matchedDecisions' | 'exceptions' | 'graphContext'
-> & { exceptionState?: ExceptionCoverageState };
+> & {
+  exceptionState?: ExceptionCoverageState;
+  coverageNote?: string;
+  totalFindingCount?: number;
+};
 
 function buildOutput(target: string, result: CheckResult): CheckDecisionConflictsActionOutput {
   const exceptionState = result.exceptionState ?? 'NONE';
   const advisory = buildAdvisory(result.status, exceptionState);
   const policyCount = result.evaluatedDecisionCount;
   const conflictCount = result.matchedDecisions.length;
+  const totalFindingCount = result.totalFindingCount ?? conflictCount;
   const summary =
     advisory === 'NO_POLICIES'
       ? 'No active policies were available for this check.'
@@ -99,9 +108,16 @@ function buildOutput(target: string, result: CheckResult): CheckDecisionConflict
     exceptionState,
     advisory,
     shouldBlockPr: advisory !== 'NO_DRIFT' && advisory !== 'APPROVED_EXCEPTION',
-    recommendedAction: buildRecommendedAction(advisory, exceptionState, result.matchedDecisions),
+    recommendedAction: buildRecommendedAction(
+      advisory,
+      exceptionState,
+      result.matchedDecisions,
+      result.coverageNote
+    ),
     evaluatedDecisionCount: policyCount,
     conflictCount,
+    totalFindingCount,
+    ...(result.coverageNote ? { coverageNote: result.coverageNote } : {}),
     matchedDecisions: result.matchedDecisions,
     exceptions: result.exceptions.map(({ id, issueKey, decisionId, status, expiresAt }) => ({
       id, issueKey, decisionId, status, expiresAt,
@@ -132,6 +148,7 @@ function unavailable(target: string, message: string): CheckDecisionConflictsAct
     recommendedAction: message,
     evaluatedDecisionCount: 0,
     conflictCount: 0,
+    totalFindingCount: 0,
     matchedDecisions: [],
     exceptions: [],
     graphContext: {
@@ -201,16 +218,23 @@ export async function handler(
       });
     }
 
+    const { decisions, coverageNote } = await listVisibleDecisionsWithCoverage();
     const evaluation = evaluateTextAgainstDecisions({
       targetLabel: target,
-      text: title ? title + '\n' + specText : specText,
-      decisions: await listVisibleDecisions(),
+      text: sanitizeDraftForEvaluation(title ? title + '\n' + specText : specText),
+      decisions,
     });
     const provenance = await enrichPolicyFindings(evaluation.matchedDecisions, {
       cloudId,
       installContext: context?.installContext,
     });
-    return buildOutput(target, { ...evaluation, ...provenance, exceptions: [] });
+    return buildOutput(target, {
+      ...evaluation,
+      ...provenance,
+      exceptions: [],
+      totalFindingCount: provenance.matchedDecisions.length,
+      coverageNote,
+    });
   } catch (error) {
     console.error('[action:checkDecisionConflicts] Check failed:', error);
     return unavailable(target, governanceErrorMessage(error, 'Verify your access and retry the check.'));

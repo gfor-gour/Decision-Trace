@@ -12,7 +12,7 @@ import {
   canReviewException,
   canWithdrawException,
   governanceErrorMessage,
-  listVisibleDecisions,
+  listVisibleDecisionsWithCoverage,
   requireJiraUser,
 } from '../services/governanceAuthorization';
 import { JiraReadUnavailable } from '../services/jiraService';
@@ -43,6 +43,7 @@ export interface IssueGovernancePayload {
   canManagePolicies?: boolean;
   canResolveExceptionIds?: string[];
   withdrawableExceptionIds?: string[];
+  coverageNote?: string;
   error?: string;
 }
 
@@ -64,11 +65,12 @@ async function loadIssueGovernanceState(ctx: ResolverContext): Promise<IssueGove
   if (!issueKey) return { ...failure, error: 'Open DecisionTrace from a Jira issue to run a check.' };
 
   try {
-    const [currentUser, decisions, administrator] = await Promise.all([
+    const [currentUser, decisionVisibility, administrator] = await Promise.all([
       requireJiraUser(),
-      listVisibleDecisions(true),
+      listVisibleDecisionsWithCoverage(true),
       canManagePolicies(),
     ]);
+    const { decisions, coverageNote } = decisionVisibility;
     const activeDecisions = decisions.filter((decision) => decision.status === 'ACTIVE');
     const scan = await scanJiraIssueForDrift({
       issueKey,
@@ -79,6 +81,7 @@ async function loadIssueGovernanceState(ctx: ResolverContext): Promise<IssueGove
       installContext: ctx.installContext,
       authMode: 'user',
       preloadedDecisions: activeDecisions,
+      coverageNote,
     });
     if (!scan || scan.issueKey !== issueKey) {
       return { ...failure, error: 'DecisionTrace could not verify your access to this Jira issue.' };
@@ -117,6 +120,7 @@ async function loadIssueGovernanceState(ctx: ResolverContext): Promise<IssueGove
       canManagePolicies: administrator,
       canResolveExceptionIds,
       withdrawableExceptionIds,
+      ...(coverageNote ? { coverageNote } : {}),
     };
   } catch (error) {
     console.error('[issuePanelResolver] getIssueGovernanceState failed', error);

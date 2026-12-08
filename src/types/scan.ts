@@ -62,16 +62,24 @@ export type ScanTriggerSource = 'TRIGGER' | 'USER_PANEL' | 'ROVO_AGENT' | 'MCP_C
 
 export type ExceptionCoverageState = 'NONE' | 'PENDING' | 'APPROVED';
 
+export type ScanFreshness = 'CURRENT' | 'STALE_POLICY' | 'STALE_ISSUE' | 'UNSCANNED';
+
 export interface ScanResult {
   issueKey: string;
   issueId?: string;
   issueUpdatedAt?: string;
   registryVersion?: string;
+  evaluatorVersion?: string;
   reviewFingerprint?: string;
   issueSummary?: string;
   status: ScanStatus;
   exceptionState?: ExceptionCoverageState;
   matchedDecisions: MatchedDecision[];
+  totalFindingCount?: number;
+  findingsTruncated?: boolean;
+  freshness?: ScanFreshness;
+  staleReason?: string;
+  coverageNote?: string;
   activeExceptionIds: string[];
   exceptions: ExceptionRecord[];
   graphContext: TeamworkGraphSummary;

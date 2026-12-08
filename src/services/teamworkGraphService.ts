@@ -92,8 +92,8 @@ const USER_TEAMS_QUERY = `
 
 const PAGE_ID = /^\d+$/;
 const CLOUD_ID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
-const OWNERSHIP_QUERY_LIMIT = 6;
-const TEAM_LOOKUP_USER_LIMIT = 4;
+const OWNERSHIP_QUERY_LIMIT = 4;
+const TEAM_LOOKUP_USER_LIMIT = 3;
 const SYNTHETIC_ACCOUNT_IDS = new Set(['rovo-user', 'unknown-user', 'system-trigger']);
 
 export interface PolicyGraphContext {
@@ -236,7 +236,7 @@ export async function fetchUserTeams(accountId: string): Promise<GraphNodeRef[]>
       id: extractTrailingId(id),
       type: 'AtlassianTeam',
       title: displayName,
-      detail: 'Owning governance team',
+      detail: 'Related Atlassian team',
     });
   }
   return [...teams.values()];
@@ -305,7 +305,7 @@ async function resolveAnchoredPagesGraph(
     }
   }
 
-  // Hop 2: resolve owning Atlassian Teams for up to 4 unique policy contacts.
+  // Hop 2: resolve related Atlassian Teams for up to 3 unique policy contacts.
   const usersToQuery = orderedUserIds.slice(0, TEAM_LOOKUP_USER_LIMIT);
   const teamEntries = await Promise.all(
     usersToQuery.map(async (accountId) => [accountId, await deps.lookupUserTeams(accountId)] as const)
@@ -357,7 +357,7 @@ async function resolveAnchoredPagesGraph(
     graphContext.diagnosticNote =
       `Teamwork Graph resolved ${graphContext.pageOwners.length} owner(s), ` +
       `${graphContext.pageContributors.length} contributor(s), and ` +
-      `${graphContext.teams.length} team(s) across ${graphContext.relatedPages.length} of ` +
+      `${graphContext.teams.length} related team(s) across ${graphContext.relatedPages.length} of ` +
       `${pages.size} policy source(s).`;
   }
 

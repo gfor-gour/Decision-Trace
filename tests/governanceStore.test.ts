@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { kvs } from '@forge/kvs';
 import {
+  compactScanForStorage,
   createDecision,
   createException,
   listScanResultsForIssues,
@@ -10,7 +11,7 @@ import {
   withdrawException,
 } from '../src/storage/decisionStore.ts';
 import type { AuditEvent } from '../src/types/audit.ts';
-import type { ExceptionRecord, ScanResult } from '../src/types/scan.ts';
+import type { ExceptionRecord, MatchedDecision, ScanResult } from '../src/types/scan.ts';
 
 // Exercise the pinned SDK transaction builder and replace its transport at the network boundary.
 const transport = kvs['storageApi'];
@@ -281,4 +282,156 @@ test('listScanResultsForIssues deduplicates keys and loads snapshots via batchGe
   const emptyScans = await listScanResultsForIssues(['not valid']);
   assert.deepEqual(emptyScans, []);
   assert.equal(batchGet.mock.callCount(), 1);
+});
+
+test('compactScanForStorage bounds payload size, preserves metadata, and strips user-derived graph fields', () => {
+  const hugeReason = 'Violates encryption and residency policy. '.repeat(45);
+  const findings: MatchedDecision[] = Array.from({ length: 35 }, (_, idx) => ({
+    decisionId: `dec-massive-${String(idx + 1).padStart(2, '0')}`,
+    decisionRevision: '2026-12-08T00:00:00.000Z',
+    decisionTitle: `RFC-${idx + 1}: Massive Governance Policy ${'X'.repeat(180)}`,
+    domain: 'DATA_PRIVACY',
+    severity: 'HIGH',
+    matchType: 'MISSING_REQUIRED_GUARDRAIL',
+    confidenceScore: 84,
+    matchedTopicTerms: Array.from({ length: 14 }, (__, j) => `topic-term-${j}`),
+    matchedForbiddenTerms: Array.from({ length: 14 }, (__, j) => `forbidden-term-${j}`),
+    missingRequiredTerms: Array.from({ length: 14 }, (__, j) => `required-control-${j}`),
+    reason: hugeReason,
+    findings: [
+      {
+        matchType: 'MISSING_REQUIRED_GUARDRAIL',
+        terms: Array.from({ length: 12 }, (__, j) => `control-${j}`),
+        evidence: Array.from({ length: 12 }, (__, j) => `evidence-${j}-${'E'.repeat(150)}`),
+        reason: hugeReason,
+      },
+    ],
+    confluencePageId: `${10000 + idx}`,
+    confluenceUrl: `https://example.atlassian.net/wiki/spaces/COMP/pages/${10000 + idx}`,
+    ownerAccountId: 'acc-owner-1',
+    ownerDisplayName: 'Priya Nair',
+    ownerTeamNames: ['Security Architecture'],
+    contributorNames: ['Alex Chen'],
+    graphProvenance: 'Teamwork Graph: Owner Priya Nair (Security Architecture)',
+  }));
+
+  const massiveScan: ScanResult = {
+    issueKey: 'fin-99',
+    issueId: '10099',
+    issueUpdatedAt: '2026-12-08T02:00:00.000Z',
+    issueSummary: 'Massive multi-policy compliance review '.repeat(12),
+    status: 'EXCEPTION',
+    exceptionState: 'PENDING',
+    matchedDecisions: findings,
+    activeExceptionIds: ['exc-101', 'exc-102'],
+    exceptions: [
+      {
+        id: 'exc-101',
+        issueKey: 'FIN-99',
+        decisionId: 'dec-massive-01',
+        decisionTitle: 'RFC-1',
+        status: 'PENDING',
+        requestedByAccountId: requester.accountId,
+        justification: 'Temporary exception under review.',
+        decisionRevision: '2026-12-08T00:00:00.000Z',
+        reviewFingerprint: 'fp-massive',
+        createdAt: '2026-12-08T00:00:00.000Z',
+      },
+    ],
+    graphContext: {
+      available: true,
+      source: 'TEAMWORK_GRAPH',
+      echoOk: true,
+      relatedPages: [
+        {
+          ari: 'ari:cloud:confluence:site-1:page/10000',
+          id: '10000',
+          type: 'ConfluencePage',
+          title: 'RFC-1',
+        },
+      ],
+      relatedIssues: [
+        {
+          ari: 'ari:cloud:jira:site-1:issue/10099',
+          id: '10099',
+          type: 'JiraWorkItem',
+          title: 'FIN-99',
+        },
+      ],
+      teams: [
+        {
+          ari: 'ari:cloud:identity::team/team-sec-01',
+          id: 'team-sec-01',
+          type: 'AtlassianTeam',
+          title: 'Security Architecture',
+        },
+      ],
+      pageOwners: [
+        {
+          ari: 'ari:cloud:identity::user/acc-owner-1',
+          id: 'acc-owner-1',
+          type: 'AtlassianUser',
+          title: 'Priya Nair',
+        },
+      ],
+      pageContributors: [
+        {
+          ari: 'ari:cloud:identity::user/acc-contrib-1',
+          id: 'acc-contrib-1',
+          type: 'AtlassianUser',
+          title: 'Alex Chen',
+        },
+      ],
+      escalationPathCount: 1,
+      diagnosticNote: 'Teamwork Graph resolved 1 owner(s) and 1 related team(s).',
+      queriedAt: '2026-12-08T02:00:00.000Z',
+    },
+    evaluatedDecisionCount: 42,
+    registryVersion: '2026-12-08T01:30:00.000Z/rev-9',
+    reviewFingerprint: 'fp-massive',
+    evaluatorVersion: '2.0.0',
+    scannedAt: '2026-12-08T02:00:00.000Z',
+    triggeredBy: 'TRIGGER',
+  };
+
+  const compacted = compactScanForStorage(massiveScan);
+  assert.ok(Buffer.byteLength(JSON.stringify(compacted), 'utf8') <= 180_000);
+  assert.equal(compacted.issueKey, 'FIN-99');
+  assert.equal(compacted.findingsTruncated, true);
+  assert.equal(compacted.totalFindingCount, 35);
+  assert.equal(compacted.status, 'EXCEPTION');
+  assert.equal(compacted.exceptionState, 'PENDING');
+  assert.equal(compacted.evaluatedDecisionCount, 42);
+  assert.deepEqual(compacted.activeExceptionIds, ['exc-101', 'exc-102']);
+  assert.equal(compacted.evaluatorVersion, '2.0.0');
+  assert.equal(compacted.registryVersion, '2026-12-08T01:30:00.000Z/rev-9');
+  assert.deepEqual(compacted.exceptions, []);
+  assert.equal(compacted.graphContext.available, false);
+  assert.equal(compacted.graphContext.source, 'REST_FALLBACK');
+  assert.deepEqual(compacted.graphContext.relatedPages, []);
+  assert.deepEqual(compacted.graphContext.relatedIssues, []);
+  assert.deepEqual(compacted.graphContext.teams, []);
+  assert.deepEqual(compacted.graphContext.pageOwners, []);
+  assert.equal(compacted.graphContext.pageContributors, undefined);
+  assert.equal(compacted.graphContext.diagnosticNote, undefined);
+  assert.ok(compacted.matchedDecisions.length > 0 && compacted.matchedDecisions.length <= 20);
+  for (const match of compacted.matchedDecisions) {
+    assert.equal(match.ownerTeamNames, undefined);
+    assert.equal(match.contributorNames, undefined);
+    assert.equal(match.graphProvenance, undefined);
+  }
+
+  const tight = compactScanForStorage(massiveScan, 4_000);
+  assert.ok(Buffer.byteLength(JSON.stringify(tight), 'utf8') <= 4_000);
+  assert.equal(tight.findingsTruncated, true);
+  assert.equal(tight.totalFindingCount, 35);
+  assert.equal(tight.status, 'EXCEPTION');
+  assert.equal(tight.exceptionState, 'PENDING');
+  assert.equal(tight.evaluatedDecisionCount, 42);
+  assert.deepEqual(tight.activeExceptionIds, ['exc-101', 'exc-102']);
+  assert.equal(tight.evaluatorVersion, '2.0.0');
+  assert.equal(tight.registryVersion, '2026-12-08T01:30:00.000Z/rev-9');
+  assert.equal(tight.graphContext.available, false);
+  assert.deepEqual(tight.graphContext.teams, []);
+  assert.deepEqual(tight.graphContext.pageOwners, []);
 });

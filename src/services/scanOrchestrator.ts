@@ -6,8 +6,13 @@ import {
   saveScanResult,
 } from '../storage/decisionStore';
 import type { DecisionRecord, ScanResult, ScanTriggerSource } from '../types';
-import { evaluateTextAgainstDecisions, recomputeScanStatus } from './decisionEngine';
-import { listVisibleDecisions } from './governanceAuthorization';
+import {
+  EVALUATOR_VERSION,
+  evaluateTextAgainstDecisions,
+  recomputeScanStatus,
+  sanitizeDraftForEvaluation,
+} from './decisionEngine';
+import { listVisibleDecisionsWithCoverage } from './governanceAuthorization';
 import { fetchJiraIssue, getIssueReviewFingerprint, type JiraIssueDetails } from './jiraService';
 import { emptyTeamworkGraphContext, enrichPolicyFindings } from './teamworkGraphService';
 
@@ -24,6 +29,8 @@ export interface ScanIssueOptions {
   preloadedIssue?: JiraIssueDetails;
   /** Only pass decisions already authorized for the caller. */
   preloadedDecisions?: DecisionRecord[];
+  /** Optional partial-coverage notice paired with preloadedDecisions. */
+  coverageNote?: string;
   /** Read-only checks from Jira, Rovo or MCP never publish shared snapshots. */
   readOnly?: boolean;
   includeOwnership?: boolean;
@@ -49,23 +56,29 @@ export async function scanJiraIssueForDrift(
   const authMode = options.authMode ?? (options.triggeredBy === 'TRIGGER' ? 'app' : 'user');
   const canPublish = authMode === 'app' && !options.readOnly && !options.extraSpecText?.trim();
   const registryVersion = canPublish ? await getRegistryVersion() : undefined;
-  const [issue, activeDecisions] = await Promise.all([
+  const [issue, decisionSet] = await Promise.all([
     options.preloadedIssue
       ? Promise.resolve(options.preloadedIssue)
       : fetchJiraIssue(options.issueKey, authMode),
     options.preloadedDecisions
-      ?? (authMode === 'user' ? listVisibleDecisions() : listDecisions(false)),
+      ? Promise.resolve({
+          decisions: options.preloadedDecisions,
+          coverageNote: options.coverageNote,
+        })
+      : authMode === 'user'
+        ? listVisibleDecisionsWithCoverage()
+        : listDecisions(false).then((decisions) => ({ decisions, coverageNote: undefined })),
   ]);
   if (!issue) return undefined;
+  const { decisions: activeDecisions, coverageNote } = decisionSet;
 
   const extraSpec = options.extraSpecText?.trim();
   const reviewFingerprint = getIssueReviewFingerprint(issue);
 
   const evaluation = evaluateTextAgainstDecisions({
     targetLabel: issue.key,
-    text: extraSpec
-      ? `${issue.combinedEvaluationText}\n\nProposed Spec / Diff:\n${extraSpec}`
-      : issue.combinedEvaluationText,
+    text: extraSpec ? sanitizeDraftForEvaluation(extraSpec) : issue.combinedEvaluationText,
+    scopeContextText: extraSpec ? issue.combinedEvaluationText : undefined,
     decisions: activeDecisions,
   });
 
@@ -98,6 +111,9 @@ export async function scanJiraIssueForDrift(
     status: verdict.status,
     exceptionState: verdict.exceptionState,
     matchedDecisions,
+    totalFindingCount: matchedDecisions.length,
+    freshness: 'CURRENT',
+    ...(coverageNote ? { coverageNote } : {}),
     activeExceptionIds: verdict.activeExceptionIds,
     exceptions: [...exceptionsById.values()].sort((left, right) => right.createdAt.localeCompare(left.createdAt)),
     graphContext,
@@ -105,6 +121,7 @@ export async function scanJiraIssueForDrift(
     scannedAt: new Date().toISOString(),
     triggeredBy: options.triggeredBy,
     registryVersion,
+    evaluatorVersion: EVALUATOR_VERSION,
     reviewFingerprint: extraSpec ? undefined : reviewFingerprint,
   };
 
@@ -127,7 +144,7 @@ export async function scanProjectIssuesBatch(options: {
 }): Promise<ScanResult[]> {
   if (options.issueKeys.length === 0) return [];
 
-  const activeDecisions = await listVisibleDecisions();
+  const { decisions: activeDecisions, coverageNote } = await listVisibleDecisionsWithCoverage();
   const scans: ScanResult[] = [];
   const chunkSize = 4;
   for (let i = 0; i < options.issueKeys.length; i += chunkSize) {
@@ -144,6 +161,7 @@ export async function scanProjectIssuesBatch(options: {
         installContext: options.installContext,
         preloadedIssue,
         preloadedDecisions: activeDecisions,
+        coverageNote,
         includeOwnership: false,
       });
     }));

@@ -23,6 +23,8 @@ export interface DecisionRecord {
   forbiddenTerms: string[];
   /** Guardrail terms expected when a ticket touches this decision's topic scope. */
   requiredTerms: string[];
+  /** Conjunctive normal form control groups: every inner group is an OR-list of acceptable alternatives and all groups must be satisfied. */
+  requiredControlGroups?: string[][];
   requiredControlMode?: RequiredControlMode;
   domain: DecisionDomain;
   severity: DecisionSeverity;
@@ -46,6 +48,7 @@ export interface CreateDecisionInput {
   keywords: string[];
   forbiddenTerms?: string[];
   requiredTerms?: string[];
+  requiredControlGroups?: string[][];
   requiredControlMode?: RequiredControlMode;
   domain: DecisionDomain;
   severity: DecisionSeverity;

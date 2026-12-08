@@ -150,4 +150,28 @@ describe('Confluence RFC & Jira ADF Deterministic Parser', () => {
     assert.ok(allParsed.requiredTerms.includes('kms'));
     assert.equal(allParsed.requiredControlMode, 'ALL');
   });
+
+  it('parses mixed AND/OR prose as requiredControlGroups with requiredControlMode ALL', () => {
+    const html = '<p>Services must use KMS and store data in eu-central-1 or eu-west-1.</p>';
+    const parsed = parseConfluenceRfcToDecision('RFC-106: KMS & EU Residency', html);
+    assert.deepEqual(parsed.requiredControlGroups, [['kms'], ['eu-central-1', 'eu-west-1']]);
+    assert.equal(parsed.requiredControlMode, 'ALL');
+    assert.deepEqual(parsed.requiredTerms, ['kms', 'eu-central-1', 'eu-west-1']);
+  });
+
+  it('classifies negated guardrail prose under forbiddenTerms rather than requiredTerms', () => {
+    const html = '<p>Services must not use KMS for temporary cache data.</p>';
+    const parsed = parseConfluenceRfcToDecision('RFC-107: Temporary Cache Boundary', html);
+    assert.ok(parsed.forbiddenTerms.includes('kms'));
+    assert.ok(!parsed.requiredTerms.includes('kms'));
+    assert.deepEqual(parsed.requiredTerms, []);
+  });
+
+  it('parses explicit Required Controls with mixed commas and OR alternatives into requiredControlGroups', () => {
+    const html = '<p><strong>Required Controls:</strong> kms, eu-central-1 or eu-west-1</p>';
+    const parsed = parseConfluenceRfcToDecision('RFC-108: Explicit Mixed Controls', html);
+    assert.deepEqual(parsed.requiredControlGroups, [['kms'], ['eu-central-1', 'eu-west-1']]);
+    assert.equal(parsed.requiredControlMode, 'ALL');
+    assert.deepEqual(parsed.requiredTerms, ['kms', 'eu-central-1', 'eu-west-1']);
+  });
 });

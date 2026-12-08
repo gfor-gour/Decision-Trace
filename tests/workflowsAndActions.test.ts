@@ -17,30 +17,36 @@ const NOW = '2026-12-08T00:00:00.000Z';
 /**
  * Node's native ESM resolver requires explicit `.ts` extensions on relative imports,
  * whereas Forge's bundler resolves extensionless `./foo` imports inside `src/`.
- * Register a temporary synchronous resolve hook only while loading `policyWorkflow.ts`.
+ * Register a temporary synchronous resolve hook only while loading a module under `src/`.
  */
-async function loadPolicyWorkflow() {
+async function loadSrcModule<T>(specifier: string): Promise<T> {
   const hook = registerHooks({
-    resolve(specifier, context, nextResolve) {
+    resolve(spec, context, nextResolve) {
       if (
-        (specifier.startsWith('./') || specifier.startsWith('../')) &&
-        !/\.[a-z0-9]+$/i.test(specifier) &&
+        (spec.startsWith('./') || spec.startsWith('../')) &&
+        !/\.[a-z0-9]+$/i.test(spec) &&
         context.parentURL?.includes('/src/')
       ) {
         try {
-          return nextResolve(`${specifier}.ts`, context);
+          return nextResolve(`${spec}.ts`, context);
         } catch {
-          return nextResolve(`${specifier}/index.ts`, context);
+          return nextResolve(`${spec}/index.ts`, context);
         }
       }
-      return nextResolve(specifier, context);
+      return nextResolve(spec, context);
     },
   });
   try {
-    return await import('../src/services/policyWorkflow.ts');
+    return (await import(specifier)) as T;
   } finally {
     hook.deregister();
   }
+}
+
+async function loadPolicyWorkflow() {
+  return loadSrcModule<typeof import('../src/services/policyWorkflow.ts')>(
+    '../src/services/policyWorkflow.ts'
+  );
 }
 
 describe('Policy Workflow Field Normalization (applyPolicyFields)', () => {
@@ -232,7 +238,7 @@ describe('Teamwork Graph Multi-Hop Enrichment & Overview', () => {
         id: 'team-sec-01',
         type: 'AtlassianTeam',
         title: 'Security Architecture',
-        detail: 'Owning governance team',
+        detail: 'Related Atlassian team',
       },
     ]);
 
@@ -280,7 +286,7 @@ describe('Teamwork Graph Multi-Hop Enrichment & Overview', () => {
                   id: 'team-comp-eng',
                   type: 'AtlassianTeam',
                   title: 'Compliance Engineering',
-                  detail: 'Owning governance team',
+                  detail: 'Related Atlassian team',
                 },
               ]
             : [],
@@ -411,7 +417,7 @@ describe('Teamwork Graph Multi-Hop Enrichment & Overview', () => {
     );
     assert.equal(overview.escalationPathCount, 1);
     assert.ok(overview.diagnosticNote?.includes('1 owner(s)'));
-    assert.ok(overview.diagnosticNote?.includes('1 team(s)'));
+    assert.ok(overview.diagnosticNote?.includes('1 related team(s)'));
 
     const emptyOverview = await fetchGovernanceGraphOverview(
       decisions.filter((decision) => !decision.confluencePageId),
@@ -425,5 +431,141 @@ describe('Teamwork Graph Multi-Hop Enrichment & Overview', () => {
     );
     assert.equal(emptyOverview.available, false);
     assert.equal(emptyOverview.source, 'REST_FALLBACK');
+  });
+});
+
+describe('Jira Issue Drift Trigger Filtering (shouldScanTriggerEvent)', () => {
+  it('skips self-generated events and non-evaluated-field-only updates', async () => {
+    const { shouldScanTriggerEvent } = await loadSrcModule<
+      typeof import('../src/triggers/issueDriftTrigger.ts')
+    >('../src/triggers/issueDriftTrigger.ts');
+
+    const selfGen = shouldScanTriggerEvent({
+      eventType: 'avi:jira:updated:issue',
+      selfGenerated: true,
+      issue: { key: 'FIN-1' },
+      changelog: { items: [{ field: 'description' }] },
+    });
+    assert.deepEqual(selfGen, { scan: false, reason: 'self-generated' });
+
+    for (const nonEvaluatedField of ['assignee', 'priority', 'status']) {
+      const decision = shouldScanTriggerEvent({
+        eventType: 'avi:jira:updated:issue',
+        issue: { key: 'FIN-2' },
+        changelog: { items: [{ field: nonEvaluatedField }] },
+      });
+      assert.deepEqual(decision, { scan: false, reason: 'non-evaluated-fields-only' });
+    }
+
+    const multiNoise = shouldScanTriggerEvent({
+      eventType: 'avi:jira:updated:issue',
+      issue: { key: 'FIN-3' },
+      changelog: {
+        items: [
+          { field: 'assignee', fieldId: 'assignee' },
+          { field: 'priority', fieldId: 'priority' },
+          { field: 'status', fieldId: 'status' },
+        ],
+      },
+    });
+    assert.deepEqual(multiNoise, { scan: false, reason: 'non-evaluated-fields-only' });
+  });
+
+  it('scans updated issues when evaluated fields change or changelog is absent, and always scans created issues', async () => {
+    const { shouldScanTriggerEvent } = await loadSrcModule<
+      typeof import('../src/triggers/issueDriftTrigger.ts')
+    >('../src/triggers/issueDriftTrigger.ts');
+
+    for (const evaluatedField of ['description', 'summary', 'labels', 'components']) {
+      const decision = shouldScanTriggerEvent({
+        eventType: 'avi:jira:updated:issue',
+        issue: { key: 'FIN-4' },
+        changelog: {
+          items: [{ field: 'status' }, { field: evaluatedField }],
+        },
+      });
+      assert.deepEqual(decision, { scan: true });
+    }
+
+    const noChangelog = shouldScanTriggerEvent({
+      eventType: 'avi:jira:updated:issue',
+      issue: { key: 'FIN-5' },
+    });
+    assert.deepEqual(noChangelog, { scan: true });
+
+    const created = shouldScanTriggerEvent({
+      eventType: 'avi:jira:created:issue',
+      issue: { key: 'FIN-6' },
+      changelog: { items: [{ field: 'status' }] },
+    });
+    assert.deepEqual(created, { scan: true });
+  });
+});
+
+describe('Confluence Visibility Check (listVisibleConfluencePageIdsDetailed)', () => {
+  it('throws on HTTP 401 instead of silently swallowing broken authorization', async (t) => {
+    const { listVisibleConfluencePageIdsDetailed } = await loadSrcModule<
+      typeof import('../src/services/confluenceService.ts')
+    >('../src/services/confluenceService.ts');
+
+    t.mock.method(console, 'error', () => undefined);
+    const mockedUserClient = {
+      requestConfluence: async () => ({
+        ok: false,
+        status: 401,
+        headers: new Headers(),
+        json: async () => ({ message: 'Unauthorized' }),
+      }),
+    } as unknown as ReturnType<typeof api.asUser>;
+    t.mock.method(api, 'asUser', () => mockedUserClient);
+
+    await assert.rejects(
+      listVisibleConfluencePageIdsDetailed(['101', '102']),
+      /HTTP 401/
+    );
+  });
+
+  it('returns empty visibleIds with restricted=true on HTTP 403', async (t) => {
+    const { listVisibleConfluencePageIdsDetailed } = await loadSrcModule<
+      typeof import('../src/services/confluenceService.ts')
+    >('../src/services/confluenceService.ts');
+
+    t.mock.method(console, 'warn', () => undefined);
+    const mockedUserClient = {
+      requestConfluence: async () => ({
+        ok: false,
+        status: 403,
+        headers: new Headers(),
+        json: async () => ({ message: 'Forbidden' }),
+      }),
+    } as unknown as ReturnType<typeof api.asUser>;
+    t.mock.method(api, 'asUser', () => mockedUserClient);
+
+    const result = await listVisibleConfluencePageIdsDetailed(['101', '102']);
+    assert.deepEqual(result.visibleIds, new Set<string>());
+    assert.equal(result.restricted, true);
+    assert.ok(result.reason?.includes('403'));
+  });
+
+  it('returns partial visibleIds with restricted=true when 1 of 2 requested pages is returned', async (t) => {
+    const { listVisibleConfluencePageIdsDetailed } = await loadSrcModule<
+      typeof import('../src/services/confluenceService.ts')
+    >('../src/services/confluenceService.ts');
+
+    const mockedUserClient = {
+      requestConfluence: async () => ({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => ({
+          results: [{ id: '101', title: 'RFC-101 Visible Policy' }],
+        }),
+      }),
+    } as unknown as ReturnType<typeof api.asUser>;
+    t.mock.method(api, 'asUser', () => mockedUserClient);
+
+    const result = await listVisibleConfluencePageIdsDetailed(['101', '102']);
+    assert.deepEqual(result.visibleIds, new Set(['101']));
+    assert.equal(result.restricted, true);
   });
 });

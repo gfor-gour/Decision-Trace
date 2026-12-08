@@ -1,6 +1,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluateTextAgainstDecisions } from '../src/services/decisionEngine.ts';
+import {
+  evaluateTextAgainstDecisions,
+  sanitizeDraftForEvaluation,
+} from '../src/services/decisionEngine.ts';
 import type { DecisionRecord, ExceptionRecord, TeamworkGraphSummary } from '../src/types/index.ts';
 
 const NOW = '2026-12-08T00:00:00.000Z';
@@ -544,5 +547,125 @@ describe('DecisionTrace Deterministic Conflict Engine', () => {
     assert.equal(result.status, 'CONFLICT');
     assert.equal(result.exceptionState, 'NONE');
     assert.deepEqual(result.activeExceptionIds, []);
+  });
+
+  it('enforces mixed AND/OR requiredControlGroups (KMS AND (eu-central-1 OR eu-west-1)) without false greens', () => {
+    const groupedPolicy: DecisionRecord = {
+      id: 'dec-kms-eu-residency',
+      title: 'RFC-106: KMS & EU Residency',
+      constraintSummary: 'Services handling GDPR customer data must use KMS and store data in eu-central-1 or eu-west-1.',
+      keywords: ['gdpr', 'customer data'],
+      forbiddenTerms: [],
+      requiredTerms: ['kms', 'eu-central-1', 'eu-west-1'],
+      requiredControlGroups: [['kms'], ['eu-central-1', 'eu-west-1']],
+      requiredControlMode: 'ALL',
+      domain: 'DATA_PRIVACY',
+      severity: 'HIGH',
+      status: 'ACTIVE',
+      createdAt: NOW,
+      updatedAt: NOW,
+    };
+
+    const missingKms = evaluateTextAgainstDecisions({
+      targetLabel: 'FIN-17',
+      text: 'Store GDPR customer data in eu-west-1 buckets for regional analytics.',
+      decisions: [groupedPolicy],
+    });
+    assert.equal(missingKms.status, 'CONFLICT');
+    const missingKmsMatch = missingKms.matchedDecisions[0];
+    assert.ok(missingKmsMatch);
+    assert.equal(missingKmsMatch.matchType, 'MISSING_REQUIRED_GUARDRAIL');
+    assert.ok(missingKmsMatch.missingRequiredTerms.includes('kms'));
+    assert.deepEqual(missingKmsMatch.missingRequiredTerms, ['kms']);
+
+    const missingRegion = evaluateTextAgainstDecisions({
+      targetLabel: 'FIN-18',
+      text: 'Store GDPR customer data encrypted using KMS managed keys.',
+      decisions: [groupedPolicy],
+    });
+    assert.equal(missingRegion.status, 'CONFLICT');
+    const missingRegionMatch = missingRegion.matchedDecisions[0];
+    assert.ok(missingRegionMatch);
+    assert.equal(missingRegionMatch.matchType, 'MISSING_REQUIRED_GUARDRAIL');
+    assert.ok(missingRegionMatch.reason.includes('eu-central-1'));
+    assert.ok(missingRegionMatch.reason.includes('eu-west-1'));
+
+    const alignedWest = evaluateTextAgainstDecisions({
+      targetLabel: 'FIN-19',
+      text: 'Store GDPR customer data encrypted with KMS in eu-west-1.',
+      decisions: [groupedPolicy],
+    });
+    assert.equal(alignedWest.status, 'ALIGNED');
+    assert.equal(alignedWest.matchedDecisions.length, 0);
+
+    const alignedCentral = evaluateTextAgainstDecisions({
+      targetLabel: 'FIN-20',
+      text: 'Store GDPR customer data encrypted with KMS in eu-central-1.',
+      decisions: [groupedPolicy],
+    });
+    assert.equal(alignedCentral.status, 'ALIGNED');
+    assert.equal(alignedCentral.matchedDecisions.length, 0);
+  });
+
+  it('uses scopeContextText only for topic scope matching and never to satisfy required controls', () => {
+    const piiEncryptionPolicy: DecisionRecord = {
+      id: 'dec-pii-scope-iso',
+      title: 'RFC-109: PII KMS Encryption',
+      constraintSummary: 'Customer PII must be encrypted with AES-256 and KMS.',
+      keywords: ['customer pii', 'pii'],
+      forbiddenTerms: [],
+      requiredTerms: ['aes-256', 'kms'],
+      requiredControlMode: 'ALL',
+      domain: 'DATA_PRIVACY',
+      severity: 'HIGH',
+      status: 'ACTIVE',
+      createdAt: NOW,
+      updatedAt: NOW,
+    };
+
+    const result = evaluateTextAgainstDecisions({
+      targetLabel: 'FIN-21',
+      scopeContextText: 'Existing Jira ticket: processes customer PII encrypted using KMS keys.',
+      text: 'Proposed draft: serialize payloads with AES-256 before writing to storage.',
+      decisions: [piiEncryptionPolicy],
+    });
+
+    assert.equal(result.status, 'CONFLICT');
+    const match = result.matchedDecisions[0];
+    assert.ok(match);
+    assert.equal(match.matchType, 'MISSING_REQUIRED_GUARDRAIL');
+    assert.ok(match.matchedTopicTerms.includes('customer pii'));
+    assert.deepEqual(match.missingRequiredTerms, ['kms']);
+  });
+
+  it('sanitizes unified git diffs by dropping removed lines while preserving normal markdown bullets', () => {
+    const unifiedDiff = [
+      'diff --git a/src/crypto.ts b/src/crypto.ts',
+      'index 1111111..2222222 100644',
+      '--- a/src/crypto.ts',
+      '+++ b/src/crypto.ts',
+      '@@ -1,2 +1,2 @@',
+      '- use kms',
+      '+ use plaintext',
+    ].join('\n');
+
+    const sanitizedDiff = sanitizeDraftForEvaluation(unifiedDiff);
+    assert.ok(!sanitizedDiff.includes('kms'));
+    assert.ok(sanitizedDiff.includes('use plaintext'));
+
+    const diffEvaluation = evaluateTextAgainstDecisions({
+      targetLabel: 'PR-101',
+      scopeContextText: 'Handles customer PII storage.',
+      text: sanitizedDiff,
+      decisions: SAMPLE_DECISIONS,
+    });
+    assert.equal(diffEvaluation.status, 'CONFLICT');
+    const piiMatch = diffEvaluation.matchedDecisions.find((m) => m.decisionId === 'dec-pii-001');
+    assert.ok(piiMatch);
+    assert.ok(piiMatch.matchedForbiddenTerms.includes('plaintext'));
+    assert.ok(piiMatch.missingRequiredTerms.includes('kms'));
+
+    const markdownBullet = '- Encrypt customer PII with aes-256 and kms';
+    assert.equal(sanitizeDraftForEvaluation(markdownBullet), markdownBullet);
   });
 });
