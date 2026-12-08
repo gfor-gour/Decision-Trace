@@ -65,7 +65,9 @@ function buildRecommendedAction(
     case 'NO_POLICIES':
       return 'Ask a policy maintainer to activate applicable decisions before relying on a drift check.';
     case 'UNAVAILABLE':
-      return 'Retry the check with a readable Jira issue or a complete proposal.';
+      return coverageNote
+        ? `${coverageNote} Verify Confluence read permissions before treating this check as clear.`
+        : 'Retry the check with a readable Jira issue or a complete proposal.';
     case 'NO_DRIFT': {
       const base =
         'No drift found against the policies you can access. Follow your usual implementation and review process.';
@@ -92,14 +94,18 @@ type CheckResult = Pick<
 
 function buildOutput(target: string, result: CheckResult): CheckDecisionConflictsActionOutput {
   const exceptionState = result.exceptionState ?? 'NONE';
-  const advisory = buildAdvisory(result.status, exceptionState);
+  const rawAdvisory = buildAdvisory(result.status, exceptionState);
+  const partialCoverageBlocked = Boolean(result.coverageNote && rawAdvisory === 'NO_DRIFT');
+  const advisory: DriftAdvisory = partialCoverageBlocked ? 'UNAVAILABLE' : rawAdvisory;
   const policyCount = result.evaluatedDecisionCount;
   const conflictCount = result.matchedDecisions.length;
   const totalFindingCount = result.totalFindingCount ?? conflictCount;
   const summary =
     advisory === 'NO_POLICIES'
       ? 'No active policies were available for this check.'
-      : target + ' — ' + conflictCount + ' decision(s) with findings across ' + policyCount + ' visible policies evaluated.';
+      : partialCoverageBlocked
+        ? `${target} — Drift check incomplete because some Confluence-linked policies could not be verified (${policyCount} visible policies evaluated).`
+        : target + ' — ' + conflictCount + ' decision(s) with findings across ' + policyCount + ' visible policies evaluated.';
 
   return {
     success: advisory !== 'UNAVAILABLE',
@@ -107,13 +113,15 @@ function buildOutput(target: string, result: CheckResult): CheckDecisionConflict
     status: result.status,
     exceptionState,
     advisory,
-    shouldBlockPr: advisory !== 'NO_DRIFT' && advisory !== 'APPROVED_EXCEPTION',
-    recommendedAction: buildRecommendedAction(
-      advisory,
-      exceptionState,
-      result.matchedDecisions,
-      result.coverageNote
-    ),
+    shouldBlockPr: partialCoverageBlocked || (advisory !== 'NO_DRIFT' && advisory !== 'APPROVED_EXCEPTION'),
+    recommendedAction: partialCoverageBlocked
+      ? `${result.coverageNote} Verify Confluence read permissions before treating this check as clear.`
+      : buildRecommendedAction(
+          advisory,
+          exceptionState,
+          result.matchedDecisions,
+          result.coverageNote
+        ),
     evaluatedDecisionCount: policyCount,
     conflictCount,
     totalFindingCount,
@@ -214,6 +222,7 @@ export async function handler(
       }
       return buildOutput(target, {
         ...scan,
+        coverageNote: scan.coverageNote,
         exceptions: scan.exceptions.filter((exception) => scan.activeExceptionIds.includes(exception.id)),
       });
     }

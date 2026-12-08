@@ -82,22 +82,15 @@ export function formatControlGroups(input: {
   requiredControlMode?: RequiredControlMode;
   requiredControlGroups?: string[][];
 }): string {
-  let groups: string[][];
-  if (input.requiredControlGroups && input.requiredControlGroups.length > 0) {
-    groups = input.requiredControlGroups
-      .map((group) => group.map((term) => term.trim()).filter(Boolean))
-      .filter((group) => group.length > 0);
-  } else if (input.requiredTerms && input.requiredTerms.length > 0) {
+  let groups = (input.requiredControlGroups ?? [])
+    .map((group) => group.map((term) => term.trim()).filter(Boolean))
+    .filter((group) => group.length > 0);
+
+  if (groups.length === 0 && input.requiredTerms && input.requiredTerms.length > 0) {
     const terms = input.requiredTerms.map((term) => term.trim()).filter(Boolean);
-    if (terms.length === 0) {
-      groups = [];
-    } else if (input.requiredControlMode === 'ANY') {
-      groups = [terms];
-    } else {
-      groups = terms.map((term) => [term]);
+    if (terms.length > 0) {
+      groups = input.requiredControlMode === 'ANY' ? [terms] : terms.map((term) => [term]);
     }
-  } else {
-    groups = [];
   }
 
   if (groups.length === 0) return 'None';
@@ -144,7 +137,7 @@ const AUDIT_EVENT_LABELS: Record<AuditEventType, string> = {
 };
 
 export function formatAuditEventLabel(eventType: AuditEventType): string {
-  return AUDIT_EVENT_LABELS[eventType];
+  return AUDIT_EVENT_LABELS[eventType] ?? eventType;
 }
 
 const DOMAIN_LABELS: Record<DecisionDomain, string> = {
@@ -159,7 +152,7 @@ const DOMAIN_LABELS: Record<DecisionDomain, string> = {
 };
 
 export function formatDomainLabel(domain: DecisionDomain): string {
-  return DOMAIN_LABELS[domain];
+  return DOMAIN_LABELS[domain] ?? domain;
 }
 
 const findingLabels: Record<MatchedDecision['matchType'], string> = {

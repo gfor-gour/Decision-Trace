@@ -668,4 +668,65 @@ describe('DecisionTrace Deterministic Conflict Engine', () => {
     const markdownBullet = '- Encrypt customer PII with aes-256 and kms';
     assert.equal(sanitizeDraftForEvaluation(markdownBullet), markdownBullet);
   });
+
+  it('detects coordinated negation across ANY alternatives while allowing explicit alternative adoption', () => {
+    const anyPolicy: DecisionRecord = {
+      id: 'dec-payment-kms-or-mfa',
+      title: 'RFC-115: Payment KMS or MFA Guardrail',
+      constraintSummary: 'Payment flows must use KMS or MFA.',
+      keywords: ['payment'],
+      forbiddenTerms: [],
+      requiredTerms: ['kms', 'mfa'],
+      requiredControlMode: 'ANY',
+      domain: 'FINTECH',
+      severity: 'HIGH',
+      status: 'ACTIVE',
+      createdAt: NOW,
+      updatedAt: NOW,
+    };
+
+    const bothNegated = evaluateTextAgainstDecisions({
+      targetLabel: 'FIN-22',
+      text: 'Payment will not use KMS or MFA.',
+      decisions: [anyPolicy],
+    });
+    assert.equal(bothNegated.status, 'CONFLICT');
+    const match = bothNegated.matchedDecisions[0];
+    assert.ok(match);
+    assert.equal(match.matchType, 'NEGATED_GUARDRAIL');
+    assert.deepEqual(match.findings?.[0]?.terms, ['kms', 'mfa']);
+
+    const alternativeAdopted = evaluateTextAgainstDecisions({
+      targetLabel: 'FIN-23',
+      text: 'Payment will not use KMS, and will use MFA.',
+      decisions: [anyPolicy],
+    });
+    assert.equal(alternativeAdopted.status, 'ALIGNED');
+    assert.equal(alternativeAdopted.matchedDecisions.length, 0);
+  });
+
+  it('strips unified diff file/hunk metadata and removed lines while preserving trailing markdown bullets', () => {
+    const patchWithTrailingMarkdown =
+      'diff --git a/kms.tf b/kms.tf\n--- a/kms.tf\n+++ b/kms.tf\n@@ -1,2 +1,1 @@ func kms()\n-use kms\n keep pii\n\n- Use Mixpanel';
+
+    const sanitized = sanitizeDraftForEvaluation(patchWithTrailingMarkdown);
+    assert.ok(!/\bkms\b/i.test(sanitized), 'Diff headers, hunk label, and removed lines must not satisfy kms');
+    assert.ok(sanitized.includes('keep pii'));
+    assert.ok(sanitized.includes('- Use Mixpanel'), 'Trailing markdown bullet must be preserved');
+
+    const result = evaluateTextAgainstDecisions({
+      targetLabel: 'PR-102',
+      text: sanitized,
+      decisions: SAMPLE_DECISIONS,
+    });
+    assert.equal(result.status, 'CONFLICT');
+    const piiMatch = result.matchedDecisions.find((m) => m.decisionId === 'dec-pii-001');
+    assert.ok(piiMatch);
+    assert.ok(piiMatch.matchedForbiddenTerms.includes('mixpanel'));
+    assert.ok(piiMatch.missingRequiredTerms.includes('kms'));
+    assert.deepEqual(
+      piiMatch.findings?.map((f) => f.matchType),
+      ['FORBIDDEN_PATTERN', 'MISSING_REQUIRED_GUARDRAIL']
+    );
+  });
 });

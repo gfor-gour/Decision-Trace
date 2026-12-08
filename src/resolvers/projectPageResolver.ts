@@ -19,7 +19,7 @@ import {
   requirePolicyAdministrator,
   requireProjectVisibility,
 } from '../services/governanceAuthorization';
-import { fetchRecentProjectIssues, JiraReadUnavailable } from '../services/jiraService';
+import { fetchJiraIssue, fetchRecentProjectIssues, JiraReadUnavailable } from '../services/jiraService';
 import { buildConfluencePolicyImpact } from '../services/policyImpactService';
 import { fetchPolicyPreview, registerPolicy } from '../services/policyWorkflow';
 import { scanProjectIssuesBatch } from '../services/scanOrchestrator';
@@ -29,6 +29,7 @@ import {
   fetchGovernanceGraphOverview,
 } from '../services/teamworkGraphService';
 import {
+  compactScanForStorage,
   getCurrentExceptions,
   getDecision,
   getRegistryVersion,
@@ -151,18 +152,33 @@ resolver.define('getDashboardData', async (req): Promise<DashboardResponse> => {
     ]);
 
     const activeCount = decisions.filter(isEvaluableDecision).length;
-    const candidateScans = cachedScans.filter((scan) => {
+    const candidateEntries: Array<{
+      scan: ScanResult;
+      completeRefs: Array<{ decisionId: string; decisionRevision?: string }>;
+    }> = [];
+    for (const scan of cachedScans) {
       const issue = visibleByKey.get(scan.issueKey);
-      return Boolean(
+      const completeRefs =
+        scan.allMatchedDecisionRefs ??
+        (!scan.findingsTruncated
+          ? scan.matchedDecisions.map((match) => ({
+              decisionId: match.decisionId,
+              decisionRevision: match.decisionRevision,
+            }))
+          : undefined);
+      if (
         issue &&
         scan.issueId === issue.id &&
-        scan.matchedDecisions.every((match) => visibleDecisions.has(match.decisionId))
-      );
-    });
+        completeRefs &&
+        completeRefs.every((ref) => visibleDecisions.has(ref.decisionId))
+      ) {
+        candidateEntries.push({ scan, completeRefs });
+      }
+    }
 
     const currentExceptionsByScan = await Promise.all(
-      candidateScans.map((scan) =>
-        getCurrentExceptions(scan.issueKey, scan.reviewFingerprint, scan.matchedDecisions)
+      candidateEntries.map(({ scan, completeRefs }) =>
+        getCurrentExceptions(scan.issueKey, scan.reviewFingerprint, completeRefs as MatchedDecision[])
       )
     );
 
@@ -190,7 +206,7 @@ resolver.define('getDashboardData', async (req): Promise<DashboardResponse> => {
     }
 
     // Recompute CURRENT scan status from direct current-exception lookups while preserving stale scans explicitly.
-    const scans = candidateScans.map((scan, index): ScanResult => {
+    const scans = candidateEntries.map(({ scan, completeRefs }, index): ScanResult => {
       const issue = visibleByKey.get(scan.issueKey)!;
       const issueExceptions = exceptionsByIssue.get(scan.issueKey) ?? [];
       const currentExceptionsForScan = currentExceptionsByScan[index] ?? [];
@@ -209,7 +225,7 @@ resolver.define('getDashboardData', async (req): Promise<DashboardResponse> => {
       if (freshness === 'CURRENT') {
         const status = scan.status === 'UNSCANNED'
           ? { status: scan.status, exceptionState: scan.exceptionState, activeExceptionIds: [] }
-          : recomputeScanStatus(scan.matchedDecisions, currentExceptionsForScan, {
+          : recomputeScanStatus(completeRefs as MatchedDecision[], currentExceptionsForScan, {
             issueKey: scan.issueKey,
             reviewFingerprint: scan.reviewFingerprint,
             evaluatedDecisionCount: scan.evaluatedDecisionCount,
@@ -345,13 +361,19 @@ resolver.define('previewConfluenceDecision', async (req) => {
       requirePolicyAdministrator(),
     ]);
     const { preview, existing } = await fetchPolicyPreview(pageId.trim());
-    const impact = await buildConfluencePolicyImpact({
+    const { impact, unavailable, skippedReason } = await buildConfluencePolicyImpact({
       projectKey,
       preview,
       existingDecision: existing,
       maxIssues: PROJECT_DASHBOARD_ISSUE_LIMIT,
     });
-    return { ok: true, preview, impact };
+    return {
+      ok: true,
+      preview,
+      impact,
+      impactUnavailable: unavailable,
+      impactSkippedReason: skippedReason,
+    };
   } catch (error) {
     console.error('[projectPageResolver] previewConfluenceDecision failed', error);
     return { ok: false, error: governanceErrorMessage(error, 'Failed to preview the Confluence policy.') };
@@ -359,9 +381,17 @@ resolver.define('previewConfluenceDecision', async (req) => {
 });
 
 resolver.define('importConfluenceDecision', async (req) => {
-  const { pageId, expectedPageVersion, refresh } = (req.payload ?? {}) as {
+  const {
+    pageId,
+    expectedPageVersion,
+    expectedExistingDecisionId,
+    expectedExistingDecisionRevision,
+    refresh,
+  } = (req.payload ?? {}) as {
     pageId?: string;
     expectedPageVersion?: number;
+    expectedExistingDecisionId?: string | null;
+    expectedExistingDecisionRevision?: string;
     refresh?: boolean;
   };
   if (!isValidConfluencePageId(pageId)) return { ok: false, error: 'Select a valid Confluence page.' };
@@ -369,11 +399,24 @@ resolver.define('importConfluenceDecision', async (req) => {
     return { ok: false, error: 'Preview this Confluence page before activating its policy.' };
   }
 
+  const normalizedExpectedExistingDecisionId =
+    expectedExistingDecisionId === null
+      ? null
+      : typeof expectedExistingDecisionId === 'string'
+        ? sanitizeBoundedText(expectedExistingDecisionId, 80)
+        : undefined;
+  const normalizedExpectedExistingDecisionRevision =
+    typeof expectedExistingDecisionRevision === 'string'
+      ? sanitizeBoundedText(expectedExistingDecisionRevision, 80)
+      : undefined;
+
   try {
     await requireProjectVisibility(getProjectKey(req.context as ResolverContext));
     const outcome = await registerPolicy({
       pageId,
       expectedPageVersion,
+      expectedExistingDecisionId: normalizedExpectedExistingDecisionId,
+      expectedExistingDecisionRevision: normalizedExpectedExistingDecisionRevision,
       refresh: refresh === true,
       source: 'CONFLUENCE_IMPORT',
     });
@@ -455,26 +498,70 @@ resolver.define('withdrawException', async (req) => {
 
 resolver.define('scanProjectIssues', async (req) => {
   const ctx = req.context as ResolverContext;
+  const payload = (req.payload ?? {}) as { issueKeys?: unknown };
+  const requestedIssueKeys = Array.isArray(payload.issueKeys)
+    ? [...new Set(
+        payload.issueKeys
+          .filter((key): key is string => typeof key === 'string')
+          .map((key) => key.trim().toUpperCase())
+          .filter((key) => isValidIssueKey(key))
+      )].slice(0, PROJECT_DASHBOARD_ISSUE_LIMIT)
+    : [];
 
   try {
     const projectKey = getProjectKey(ctx);
     await requireProjectVisibility(projectKey);
-    const [currentUser, issues] = await Promise.all([requireJiraUser(), fetchRecentProjectIssues(projectKey, 10)]);
-    const results = await scanProjectIssuesBatch({
-      issueKeys: issues,
-      actorAccountId: currentUser.accountId,
-      actorDisplayName: currentUser.displayName,
-      cloudId: ctx.cloudId,
-      installContext: ctx.installContext,
+    const currentUser = await requireJiraUser();
+
+    let issues;
+    let attemptedCount: number;
+    if (requestedIssueKeys.length > 0) {
+      const fetched = await Promise.all(
+        requestedIssueKeys.map((key) => fetchJiraIssue(key, 'user'))
+      );
+      issues = fetched.filter(
+        (issue): issue is NonNullable<typeof issue> =>
+          Boolean(issue && issue.projectKey.toUpperCase() === projectKey)
+      );
+      attemptedCount = requestedIssueKeys.length;
+    } else {
+      issues = await fetchRecentProjectIssues(projectKey, PROJECT_DASHBOARD_ISSUE_LIMIT);
+      attemptedCount = issues.length;
+    }
+
+    const results =
+      issues.length > 0
+        ? await scanProjectIssuesBatch({
+            issueKeys: issues,
+            actorAccountId: currentUser.accountId,
+            actorDisplayName: currentUser.displayName,
+            cloudId: ctx.cloudId,
+            installContext: ctx.installContext,
+          })
+        : [];
+
+    const compactedScans = results.map((scan): ScanResult => {
+      const activeIds = new Set(scan.activeExceptionIds);
+      const boundedExceptions = [
+        ...scan.exceptions.filter((exception) => activeIds.has(exception.id)),
+        ...scan.exceptions.filter((exception) => !activeIds.has(exception.id)),
+      ].slice(0, 10);
+      const compacted = compactScanForStorage(scan, 100_000);
+      return {
+        ...compacted,
+        freshness: 'CURRENT',
+        ...(scan.coverageNote ? { coverageNote: scan.coverageNote } : {}),
+        exceptions: boundedExceptions,
+      };
     });
 
     return {
       ok: true,
-      attemptedCount: issues.length,
-      failedCount: issues.length - results.length,
-      scannedCount: results.length,
-      conflictCount: results.filter((result) => result.status === 'CONFLICT').length,
-      scans: results,
+      attemptedCount,
+      failedCount: Math.max(0, attemptedCount - compactedScans.length),
+      scannedCount: compactedScans.length,
+      conflictCount: compactedScans.filter((result) => result.status === 'CONFLICT').length,
+      scans: compactedScans,
     };
   } catch (error) {
     console.error('[projectPageResolver] scanProjectIssues failed', error);
@@ -490,7 +577,7 @@ resolver.define('simulatePrePrDriftCheck', async (req): Promise<SimulationRespon
   const { specText: rawSpec } = (req.payload ?? {}) as { specText?: string };
   const specText = sanitizeBoundedText(rawSpec, 50_000);
   if (specText.length < 10 || (typeof rawSpec === 'string' && rawSpec.trim().length > 50_000)) {
-    return { ok: false, error: 'Enter a proposal or diff between 10 and 50,000 characters.' };
+    return { ok: false, error: 'Enter draft text between 10 and 50,000 characters.' };
   }
 
   try {

@@ -23,7 +23,14 @@ interface TriggerContext {
   cloudId?: string;
 }
 
-const EVALUATED_ISSUE_FIELDS = new Set(['summary', 'description', 'labels', 'components']);
+const EVALUATED_ISSUE_FIELDS = new Set([
+  'summary',
+  'description',
+  'label',
+  'labels',
+  'component',
+  'components',
+]);
 
 export function shouldScanTriggerEvent(
   event: JiraIssueTriggerEvent
@@ -41,12 +48,13 @@ export function shouldScanTriggerEvent(
     Array.isArray(event.changelog?.items) &&
     event.changelog.items.length > 0
   ) {
-    const hasEvaluatedFieldChange = event.changelog.items.some(
-      (item) =>
-        EVALUATED_ISSUE_FIELDS.has((item.field ?? '').trim().toLowerCase()) ||
-        EVALUATED_ISSUE_FIELDS.has((item.fieldId ?? '').trim().toLowerCase())
-    );
-    if (!hasEvaluatedFieldChange) {
+    const allItemsIdentifyNonEvaluatedFields = event.changelog.items.every((item) => {
+      const field = (item.field ?? '').trim().toLowerCase();
+      const fieldId = (item.fieldId ?? '').trim().toLowerCase();
+      if (!field && !fieldId) return false;
+      return !EVALUATED_ISSUE_FIELDS.has(field) && !EVALUATED_ISSUE_FIELDS.has(fieldId);
+    });
+    if (allItemsIdentifyNonEvaluatedFields) {
       return { scan: false, reason: 'non-evaluated-fields-only' };
     }
   }

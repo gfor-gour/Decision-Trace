@@ -161,10 +161,39 @@ Following an independent 3-reviewer audit (Forge Platform & Storage Reliability,
    - Both the **Exceptions and audit** tab and Jira issue panel display an explicit **`Superseded by policy update`** (`appearance="moved"`) lozenge on `APPROVED` or `PENDING` exceptions pinned to an outdated policy revision.
 3. **Grouped `AND`/`OR` Controls, Partial Coverage & Accurate Framing:**
    - Added `formatControlGroups(...)` in `src/frontend/scanPresentation.tsx` to format CNF grouped controls clearly (e.g. `kms AND (eu-central-1 OR eu-west-1)`, `Any one of: aes-256, kms`) across the **Policies** table and Confluence preview modal.
-   - Added `Partial policy coverage` warning banners (`data.coverageNote`, `simResult.coverageNote`, `state.coverageNote`) across the dashboard, Pre-PR simulator, and issue panel when Confluence returns 401/unavailable under fail-closed visibility checks.
+   - Added `Partial policy coverage` warning banners (`data.coverageNote`, `simResult.coverageNote`, `state.coverageNote`) across the dashboard, Pre-PR simulator, and issue panel when per-page `403`/`404` Confluence restrictions exclude unreadable policies (returning a non-green advisory `shouldBlockPr: true`), while HTTP `401` / Confluence unavailability fails closed (`Check unavailable`).
    - Updated Teamwork Graph labels from `"Owning teams"` / `"Escalation teams"` to **`Related teams`** and framed the Pre-PR simulator and MCP checks accurately as **Draft-text advisory checks** (deterministic text evaluation rather than source-code AST or git diff parsing).
    - Replaced nested `<Text>` elements inside `<Text>` in `issuePanel.tsx` with sibling `<Text>` inside `<Inline>` for strict Forge UI Kit compliance.
    - Added **Step 6 (Recommended Differentiator): Policy Revision Impact Preview** to `docs/JUDGE_SETUP_GUIDE.md` and aligned `README.md`.
+
+---
+
+## 9. Wave 4 — Codex (`gpt-6.2-sol`) & Antigravity Adversarial Review & Hardening
+
+Two independent adversarial audits (Codex `gpt-6.2-sol` + Antigravity Auditor) reviewed the Phase 2 Policy-Change Impact Preview, authorization boundaries, KVS truncation edge cases, frontend UX, and documentation. All Critical, High, Medium, and Low findings were remediated:
+
+1. **Truncated Snapshot Authorization & 21+ Finding Status Integrity (`src/resolvers/projectPageResolver.ts`):**
+   - Cached dashboard scans now verify caller visibility across the complete finding reference list (`allMatchedDecisionRefs`, withholding legacy truncated snapshots lacking complete refs) rather than only the top-20 truncated `matchedDecisions`.
+   - `getCurrentExceptions` and `recomputeScanStatus` evaluate against complete finding refs so an uncovered 21st finding can never render as `EXCEPTION/APPROVED`.
+2. **Impact Preview Parity, Unchanged-Version Handling & Optimistic Locking (`src/services/policyImpactService.ts`, `src/resolvers/projectPageResolver.ts`, `src/frontend/projectPage.tsx`):**
+   - `buildConfluencePolicyImpact` skips unchanged active Confluence page versions (`{ skippedReason: 'This source version is already active.' }`) so previewing an active version never reports false `EXCEPTION_INVALIDATED`, skips over-limit control-group drafts, returns `{ unavailable: true }` when Jira reads fail, and canonicalizes candidates via `applyPolicyFields(preview, {})` so preview matches activation identically.
+   - `importConfluenceDecision` forwards `expectedExistingDecisionId` and `expectedExistingDecisionRevision` to `registerPolicy` to prevent TOCTOU race conditions between preview and activation.
+   - The Confluence import preview modal blocks activation with a **Too many required control groups** warning when `requiredControlsExceededLimit` is set, hides impact cards on unchanged versions, shows a subtle unavailable note on transient preview fetch failures, displays `continuingConflictCount` and `resolvedConflictCount` inline when non-zero, formats prior exception badges cleanly (`Prior approved exception` / `Prior pending exception`), filters out `STAYS_ALIGNED` rows from the impacted list (`Showing X of Y impacted issues`), and updates warning copy to cover both approved and pending revision-bound exceptions.
+3. **Bounded Project Recheck & Payload Compaction (`src/resolvers/projectPageResolver.ts`, `src/frontend/projectPage.tsx`):**
+   - `scanProjectIssues` aligns its default fetch cap with `PROJECT_DASHBOARD_ISSUE_LIMIT` (12), accepts optional validated/deduplicated `issueKeys` scoped strictly to the current project, and compacts each returned scan (`compactScanForStorage(..., 100_000)` with `freshness: 'CURRENT'`, preserved `coverageNote`, and `<= 10` active/recent exceptions) to stay well within Forge's 5 MB resolver limit even at 150 active policies.
+   - Stale banners hide the **Recheck stale issues** action when 0 active policies remain, pass targeted stale `issueKeys` when clicked, refresh `coverageNote`, and use accurate singular/plural copy.
+4. **Superseded & Expired Exception Accuracy (`src/resolvers/issuePanelResolver.ts`, `src/frontend/issuePanel.tsx`, `src/frontend/projectPage.tsx`, `src/frontend/scanPresentation.tsx`):**
+   - `issuePanelResolver` passes `visibleHistoryDecisionIds` into `scanJiraIssueForDrift` and returns `supersededDecisionIds` so `issuePanel.tsx` reliably badges superseded exceptions.
+   - Both the dashboard **Pending exceptions** KPI and exception Review cells exclude/identify superseded and expired `PENDING` requests (`Superseded — request a fresh exception` / `Expired`) instead of showing `Awaiting another reviewer`.
+   - `formatControlGroups` cleanly falls back to `requiredTerms` when `requiredControlGroups` contains only empty groups, and `formatDomainLabel` / `formatAuditEventLabel` add safe raw-value fallbacks.
+5. **Demo & Documentation Alignment (`src/frontend/projectPage.tsx`, `docs/JUDGE_SETUP_GUIDE.md`, `README.md`, `docs/BUILD_LOG.md`):**
+   - Added `in eu-central-1` to `SAMPLE_ALIGNED_SPEC` and Step 7's revised MCP draft so Step 7 stays green immediately after Step 6's `eu-central-1 OR eu-west-1` policy tightening.
+   - Aligned structured-field syntax (`kms, eu-central-1 OR eu-west-1`), clarified session-scoped **Recheck stale issues** behavior, updated `simulatePrePrDriftCheck` validation copy, and clearly distinguished HTTP `401` fail-closed (`Check unavailable`) from per-page `403`/`404` **Partial policy coverage** (`shouldBlockPr: true`).
+
+| Wave 4 Verification Check | Result |
+| --- | --- |
+| `npm run typecheck` | **PASS** (0 errors) |
+| `npm test` | **PASS** (80/80 tests across 10 suites) |
 
 ### Ready-to-Paste `app.rovo` Manifest Metadata (Ahead of Jan 5, 2027 Enforcement)
 Once running **Node `>= 22.23.4`** with **`@forge/cli@15+`** (and once the released Forge manifest validator accepts `app.rovo`), paste this block under `app:` in `manifest.yml`:

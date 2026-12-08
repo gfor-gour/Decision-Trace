@@ -43,6 +43,7 @@ export interface IssueGovernancePayload {
   canManagePolicies?: boolean;
   canResolveExceptionIds?: string[];
   withdrawableExceptionIds?: string[];
+  supersededDecisionIds?: string[];
   coverageNote?: string;
   error?: string;
 }
@@ -72,6 +73,10 @@ async function loadIssueGovernanceState(ctx: ResolverContext): Promise<IssueGove
     ]);
     const { decisions, coverageNote } = decisionVisibility;
     const activeDecisions = decisions.filter((decision) => decision.status === 'ACTIVE');
+    const visibleHistoryDecisionIds = new Set(decisions.map((decision) => decision.id));
+    const supersededDecisionIds = decisions
+      .filter((decision) => decision.status === 'SUPERSEDED')
+      .map((decision) => decision.id);
     const scan = await scanJiraIssueForDrift({
       issueKey,
       triggeredBy: 'USER_PANEL',
@@ -81,6 +86,7 @@ async function loadIssueGovernanceState(ctx: ResolverContext): Promise<IssueGove
       installContext: ctx.installContext,
       authMode: 'user',
       preloadedDecisions: activeDecisions,
+      visibleHistoryDecisionIds,
       coverageNote,
     });
     if (!scan || scan.issueKey !== issueKey) {
@@ -120,6 +126,7 @@ async function loadIssueGovernanceState(ctx: ResolverContext): Promise<IssueGove
       canManagePolicies: administrator,
       canResolveExceptionIds,
       withdrawableExceptionIds,
+      supersededDecisionIds,
       ...(coverageNote ? { coverageNote } : {}),
     };
   } catch (error) {

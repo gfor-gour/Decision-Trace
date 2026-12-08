@@ -8,6 +8,7 @@ import type {
   ExceptionRecord,
   ExceptionStatus,
   MatchedDecision,
+  MatchedDecisionRef,
   ScanResult,
 } from '../types';
 
@@ -223,10 +224,9 @@ export async function createDecision(
   const now = new Date().toISOString();
   const id = generateId('dec');
   const requiredControlGroups = normalizeControlGroups(input.requiredControlGroups);
-  const requiredTerms = normalizeTermList([
-    ...(input.requiredTerms ?? []),
-    ...(requiredControlGroups?.flat() ?? []),
-  ]);
+  const requiredTerms = requiredControlGroups
+    ? normalizeTermList(requiredControlGroups.flat(), 12 * 8)
+    : normalizeTermList(input.requiredTerms);
   const record: DecisionRecord = {
     id,
     title: sanitizeBoundedText(input.title, 200),
@@ -460,7 +460,17 @@ export function compactScanForStorage(
 ): ScanResult {
   const normalizedKey = scan.issueKey.trim().toUpperCase();
   const sourceMatches = Array.isArray(scan.matchedDecisions) ? scan.matchedDecisions : [];
-  const totalFindingCount = scan.totalFindingCount ?? sourceMatches.length;
+  const allMatchedDecisionRefs: MatchedDecisionRef[] =
+    Array.isArray(scan.allMatchedDecisionRefs) && scan.allMatchedDecisionRefs.length > 0
+      ? scan.allMatchedDecisionRefs.map((ref) => ({
+          decisionId: ref.decisionId,
+          ...(ref.decisionRevision !== undefined ? { decisionRevision: ref.decisionRevision } : {}),
+        }))
+      : sourceMatches.map((match) => ({
+          decisionId: match.decisionId,
+          ...(match.decisionRevision !== undefined ? { decisionRevision: match.decisionRevision } : {}),
+        }));
+  const totalFindingCount = scan.totalFindingCount ?? Math.max(sourceMatches.length, allMatchedDecisionRefs.length);
   const compacted = sourceMatches
     .slice(0, MAX_STORED_FINDINGS)
     .map(compactMatchedDecisionForStorage);
@@ -479,6 +489,7 @@ export function compactScanForStorage(
     status: scan.status,
     ...(scan.exceptionState !== undefined ? { exceptionState: scan.exceptionState } : {}),
     matchedDecisions: compacted,
+    allMatchedDecisionRefs,
     activeExceptionIds,
     exceptions: [],
     graphContext: {

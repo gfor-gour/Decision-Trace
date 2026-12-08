@@ -174,4 +174,86 @@ describe('Confluence RFC & Jira ADF Deterministic Parser', () => {
     assert.equal(parsed.requiredControlMode, 'ALL');
     assert.deepEqual(parsed.requiredTerms, ['kms', 'eu-central-1', 'eu-west-1']);
   });
+
+  it('strips wrapping parentheses from parenthesized explicit Required Guardrails expressions', () => {
+    const html =
+      '<p><strong>Required Guardrails:</strong> aes-256, kms, encrypted at rest, (eu-central-1 OR eu-west-1)</p>';
+    const parsed = parseConfluenceRfcToDecision('RFC-109: Parenthesized Guardrails', html);
+
+    assert.deepEqual(parsed.requiredControlGroups, [
+      ['aes-256'],
+      ['kms'],
+      ['encrypted at rest'],
+      ['eu-central-1', 'eu-west-1'],
+    ]);
+    assert.equal(parsed.requiredControlMode, 'ALL');
+    assert.deepEqual(parsed.requiredTerms, [
+      'aes-256',
+      'kms',
+      'encrypted at rest',
+      'eu-central-1',
+      'eu-west-1',
+    ]);
+    for (const term of [...parsed.requiredTerms, ...(parsed.requiredControlGroups?.flat() ?? [])]) {
+      assert.ok(!term.includes('(') && !term.includes(')'), `Unexpected parenthesis in term: ${term}`);
+    }
+  });
+
+  it('parses explicit AND-joined Required Controls with parenthesized OR alternatives', () => {
+    const html = '<p><strong>Required Controls:</strong> KMS AND (eu-central-1 OR eu-west-1)</p>';
+    const parsed = parseConfluenceRfcToDecision('RFC-110: Explicit AND-Joined Controls', html);
+
+    assert.deepEqual(parsed.requiredControlGroups, [['kms'], ['eu-central-1', 'eu-west-1']]);
+    assert.equal(parsed.requiredControlMode, 'ALL');
+    assert.deepEqual(parsed.requiredTerms, ['kms', 'eu-central-1', 'eu-west-1']);
+  });
+
+  it('separates mixed-polarity prose clauses without cross-contaminating required and forbidden terms', () => {
+    const butClause = parseConfluenceRfcToDecision(
+      'RFC-111: Mixed Polarity But Clause',
+      '<p>Payment systems must use KMS but must not log plaintext.</p>'
+    );
+    assert.ok(butClause.requiredTerms.includes('kms'));
+    assert.ok(butClause.forbiddenTerms.includes('plaintext'));
+    assert.ok(!butClause.forbiddenTerms.includes('kms'));
+
+    const andClause = parseConfluenceRfcToDecision(
+      'RFC-112: Mixed Polarity And Clause',
+      '<p>Payment systems must not use plaintext, and must use KMS and MFA.</p>'
+    );
+    assert.ok(andClause.forbiddenTerms.includes('plaintext'));
+    assert.ok(andClause.requiredTerms.includes('kms'));
+    assert.ok(andClause.requiredTerms.includes('mfa'));
+    assert.ok(!andClause.forbiddenTerms.includes('kms'));
+    assert.ok(!andClause.forbiddenTerms.includes('mfa'));
+  });
+
+  it('preserves alternative group semantics during overlap deduplication when a specific control appears in another sentence', () => {
+    const html = '<p>Services must use AES-256 or KMS. Vault backups must use AES-256-GCM.</p>';
+    const parsed = parseConfluenceRfcToDecision('RFC-113: Overlap Deduplication Preservation', html);
+
+    assert.ok(
+      parsed.requiredControlGroups?.some(
+        (group) => group.length === 2 && group[0] === 'aes-256' && group[1] === 'kms'
+      ),
+      'aes-256 must remain in ["aes-256", "kms"] rather than making kms solely mandatory'
+    );
+    assert.deepEqual(parsed.requiredControlGroups, [
+      ['aes-256', 'kms'],
+      ['vault'],
+      ['aes-256-gcm'],
+    ]);
+    assert.ok(parsed.requiredTerms.includes('aes-256'));
+    assert.ok(parsed.requiredTerms.includes('kms'));
+    assert.ok(parsed.requiredTerms.includes('aes-256-gcm'));
+  });
+
+  it('sets requiredControlsExceededLimit when an explicit required control group has more than 8 alternatives', () => {
+    const html =
+      '<p><strong>Required Controls:</strong> ctrl-1 OR ctrl-2 OR ctrl-3 OR ctrl-4 OR ctrl-5 OR ctrl-6 OR ctrl-7 OR ctrl-8 OR ctrl-9</p>';
+    const parsed = parseConfluenceRfcToDecision('RFC-114: Over-Limit Alternatives', html);
+
+    assert.equal(parsed.requiredControlsExceededLimit, true);
+    assert.equal(parsed.requiredControlGroups?.[0]?.length, 8);
+  });
 });

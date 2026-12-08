@@ -15,6 +15,11 @@ export interface ConflictFinding {
   reason: string;
 }
 
+export interface MatchedDecisionRef {
+  decisionId: string;
+  decisionRevision?: string;
+}
+
 export interface MatchedDecision {
   decisionId: string;
   decisionRevision?: string;
@@ -75,6 +80,7 @@ export interface ScanResult {
   status: ScanStatus;
   exceptionState?: ExceptionCoverageState;
   matchedDecisions: MatchedDecision[];
+  allMatchedDecisionRefs?: MatchedDecisionRef[];
   totalFindingCount?: number;
   findingsTruncated?: boolean;
   freshness?: ScanFreshness;

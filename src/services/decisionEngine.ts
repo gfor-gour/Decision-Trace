@@ -36,19 +36,20 @@ export interface EvaluationOutput {
 
 const DIFF_META_LINE_RE =
   /^(?:index [0-9a-f]+\.\.[0-9a-f]+|old mode \d+|new mode \d+|deleted file mode \d+|new file mode \d+|similarity index \d+%|rename from |rename to |Binary files |\\ No newline at end of file)/;
-const DIFF_HUNK_LINE_RE = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@(.*)$/;
+const DIFF_HUNK_LINE_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 
 /**
  * Sanitizes draft or unified-diff text prior to control evaluation.
  * Plain prose and markdown bullet lists are returned intact; unified git diffs
- * drop removed (`-`) lines and strip the leading `+` on added lines so deleted
- * code can never satisfy required controls.
+ * drop diff/file/hunk headers and removed (`-`) lines while stripping leading
+ * `+`/` ` prefixes inside active hunks so deleted code and metadata can never
+ * satisfy required controls, and trailing markdown bullets are preserved.
  */
 export function sanitizeDraftForEvaluation(rawText: string): string {
   if (!rawText) return rawText;
 
   const hasGitDiffHeader = /^diff --git /m.test(rawText);
-  const hasHunkHeader = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/m.test(rawText);
+  const hasHunkHeader = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/m.test(rawText);
   const hasUnifiedFileHeaders = /^--- \S/m.test(rawText) && /^\+\+\+ \S/m.test(rawText);
 
   if (!hasGitDiffHeader && !hasHunkHeader && !hasUnifiedFileHeaders) {
@@ -57,54 +58,66 @@ export function sanitizeDraftForEvaluation(rawText: string): string {
 
   const lines = rawText.split(/\r?\n/);
   const output: string[] = [];
-  let inDiff = false;
   let inFence = false;
+  let inHunk = false;
+  let oldRem = 0;
+  let newRem = 0;
 
   for (const line of lines) {
-    if (/^```/.test(line.trim())) {
-      if (inFence) {
-        inFence = false;
-        inDiff = false;
-      } else {
-        inFence = true;
+    const trimmed = line.trim();
+
+    if (/^```/.test(trimmed) && (!inHunk || !line.startsWith(' '))) {
+      inFence = !inFence;
+      if (!inFence) {
+        inHunk = false;
+        oldRem = 0;
+        newRem = 0;
       }
       continue;
     }
 
-    if (/^diff --git /.test(line)) {
-      inDiff = true;
-      continue;
-    }
-
-    if (/^--- \S/.test(line)) {
-      inDiff = true;
-      continue;
-    }
-
-    if (/^\+\+\+ \S/.test(line)) {
-      inDiff = true;
-      if (!/^\+\+\+ \/dev\/null(?:\s|$)/.test(line)) {
-        const pathText = line.replace(/^\+\+\+\s+(?:b\/)?/, '').trim();
-        if (pathText) output.push(pathText);
+    if (inHunk) {
+      if (line.startsWith('-') && oldRem > 0) {
+        oldRem -= 1;
+        if (oldRem <= 0 && newRem <= 0) inHunk = false;
+        continue;
       }
+      if (line.startsWith('+') && newRem > 0) {
+        newRem -= 1;
+        output.push(line.slice(1));
+        if (oldRem <= 0 && newRem <= 0) inHunk = false;
+        continue;
+      }
+      if (line.startsWith(' ') && (oldRem > 0 || newRem > 0)) {
+        oldRem -= 1;
+        newRem -= 1;
+        output.push(line.slice(1));
+        if (oldRem <= 0 && newRem <= 0) inHunk = false;
+        continue;
+      }
+      if (line.startsWith('\\')) {
+        continue;
+      }
+      inHunk = false;
+      oldRem = 0;
+      newRem = 0;
+    }
+
+    if (
+      /^diff --git /.test(line) ||
+      /^--- \S/.test(line) ||
+      /^\+\+\+ \S/.test(line) ||
+      DIFF_META_LINE_RE.test(line)
+    ) {
       continue;
     }
 
     const hunkMatch = DIFF_HUNK_LINE_RE.exec(line);
     if (hunkMatch) {
-      inDiff = true;
-      const trailingContext = hunkMatch[1]?.trim();
-      if (trailingContext) output.push(trailingContext);
+      oldRem = hunkMatch[2] !== undefined ? Number(hunkMatch[2]) : 1;
+      newRem = hunkMatch[4] !== undefined ? Number(hunkMatch[4]) : 1;
+      inHunk = oldRem > 0 || newRem > 0;
       continue;
-    }
-
-    if (inDiff) {
-      if (DIFF_META_LINE_RE.test(line)) continue;
-      if (line.startsWith('-')) continue;
-      if (line.startsWith('+')) {
-        output.push(line.slice(1));
-        continue;
-      }
     }
 
     output.push(line);
@@ -175,6 +188,9 @@ const NEGATED_STATE =
   '(?:disabled|omitted|deferred|skipped|bypassed|removed|not\\s+(?:enabled|used|signed|configured|required|encrypted))';
 const CLAUSE_WORD =
   '(?!(?:and|or|but|then|yet|while|however|instead|use|uses|using|send|sends|sending|enable|enables|allow|allows)\\b)[\\p{L}\\p{N}-]+';
+const NEGATION_SPAN_WORD =
+  '(?!(?:but|then|yet|while|however|instead|though|although|use|uses|using|send|sends|sending|enable|enables|enabled|enabling|allow|allows|allowing|with|add|adds|added|adding|require|requires|required|requiring|include|includes|included|including|keep|keeps|keeping|will|shall|must|should)\\b)[\\p{L}\\p{N}-]+';
+const NEGATION_SEP = '(?:[ \\t]*,[ \\t]*|[ \\t]+)';
 const REMEDIATION_QUALIFIER =
   '(?:the|a|an|our|all|any|existing|legacy|old|current|remaining|vendor|third[- ]party|store|storing|stored|log|logging|logged|send|sending|sent|using)';
 const REMEDIATION_BEFORE = new RegExp(
@@ -183,12 +199,13 @@ const REMEDIATION_BEFORE = new RegExp(
   'iu'
 );
 const NEGATION_BEFORE = new RegExp(
-  '(?<!' + TERM_BOUNDARY + ')' + BYPASS_VERB + '(?:[ \\t]+' + CLAUSE_WORD + '){0,5}[ \\t]+$',
+  '(?<!' + TERM_BOUNDARY + ')' + BYPASS_VERB +
+    '(?:' + NEGATION_SEP + NEGATION_SPAN_WORD + '){0,8}' + NEGATION_SEP + '$',
   'iu'
 );
 const BARE_NO_BEFORE = new RegExp(
   '(?<!' + TERM_BOUNDARY + ')no[ \\t]+(?!(?:issues?|problems?|errors?|changes?)\\b)' +
-    '(?:' + CLAUSE_WORD + '[ \\t]+){0,2}$',
+    '(?:' + NEGATION_SPAN_WORD + NEGATION_SEP + '){0,5}$',
   'iu'
 );
 const NEGATION_AFTER = new RegExp(

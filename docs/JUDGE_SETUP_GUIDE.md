@@ -9,7 +9,7 @@ DecisionTrace helps regulated FinTech and HealthTech engineering teams catch arc
 1. Open the Forge installation link from the Devpost submission and sign in as an **organization administrator** on a site (`https://<YOUR_SITE>.atlassian.net`) with **Jira** and **Confluence**.
 2. Install **DecisionTrace** in **Jira** first and connect **Confluence** on the same site. If Confluence is offered separately, open **Atlassian Administration → Apps → Sites → `<YOUR_SITE>.atlassian.net` → Connected apps → DecisionTrace** and connect Confluence there.
    - Teamwork Graph scopes (`read:graph:user:atlassian`, `read:graph:page:confluence`, `read:graph:team:atlassian`) require organization administrator approval during installation.
-   - Confluence page visibility is **401 fail-closed**: if Confluence is disconnected or a caller lacks access to a source page, DecisionTrace excludes unreadable policies and surfaces a **Partial policy coverage** warning banner.
+   - Confluence page visibility distinguishes outages from per-page restrictions: HTTP `401` or Confluence unavailability **fails closed** (**Check unavailable**), while per-page `403`/`404` restrictions exclude unreadable policies, surface a **Partial policy coverage** warning banner, and return a non-green advisory (`shouldBlockPr: true`).
 3. Open any Jira project and select **DecisionTrace Registry** from the left project navigation. Jira administrators can preview, activate, refresh, and supersede policies.
 
 > **Maintainer note:** Deploy to production (`forge deploy -e production`) before enabling **Sharing** in the Atlassian Developer Console, and verify the install link on a fresh site. For local development from source, use a registered app ID, run `forge deploy -e development`, install Jira first, and connect Confluence on the same site. See [Forge distribution](https://developer.atlassian.com/platform/forge/distribute-your-apps/), [Compatibility migration](https://developer.atlassian.com/platform/forge/migrating-a-forge-app-to-support-multiple-atlassian-apps/), and [Teamwork Graph limitations](https://developer.atlassian.com/platform/teamwork-graph/limitations-and-considerations/).
@@ -31,7 +31,7 @@ Forbidden Terms: external event collector, mixpanel
 Required Guardrails: aes-256, kms, encrypted at rest
 ```
 
-*(Tip: DecisionTrace's negation-safe RFC parser also supports grouped `AND`/`OR` controls—for example `kms AND (eu-central-1 OR eu-west-1)`—and prevents prohibited terms from leaking into required guardrails. Including both `external event collector` and `mixpanel` ensures the policy matches both the Jira draft below and the **Try a conflicting draft** button in **Pre-PR check**.)*
+*(Tip: DecisionTrace's negation-safe RFC parser also supports grouped `AND`/`OR` controls in structured fields—for example `kms, eu-central-1 OR eu-west-1`—and prevents prohibited terms from leaking into required guardrails. Including both `external event collector` and `mixpanel` ensures the policy matches both the Jira draft below and the **Try a conflicting draft** button in **Pre-PR check**.)*
 
 ### Step B — Preview & Activate the Policy in Jira
 
@@ -111,19 +111,19 @@ Verify DecisionTrace's signature governance workflow—**"What breaks when a com
 
 1. **Tighten RFC-001 in Confluence (v1 → v2):** Open **`RFC-001 Customer data in onboarding analytics`** in Confluence and update the **Required Guardrails** line to add a grouped regional residency control:
    ```text
-   Required Guardrails: aes-256, kms, encrypted at rest, (eu-central-1 OR eu-west-1)
+   Required Guardrails: aes-256, kms, encrypted at rest, eu-central-1 OR eu-west-1
    ```
    Publish the page so Confluence increments the page version (e.g., `v1 → v2`).
 2. **Preview Impact Before Activation:** Return to **DecisionTrace Registry** → **Confluence import**, locate `RFC-001`, and click **Review source version**.
 3. **Inspect the Policy-Change Impact Preview Card:** Before anything is mutated, the modal displays:
    - Parsed grouped controls formatted clearly (`aes-256 AND kms AND encrypted at rest AND (eu-central-1 OR eu-west-1)`).
-   - Bounded impact counters across recent issues in the current project: **Evaluated issues**, **Newly need review**, **Prior exceptions invalidated**, and **Stay aligned**.
+   - Bounded impact counters across recent issues in the current project: **Evaluated issues**, **Newly need review**, **Prior exceptions invalidated**, and **Stay aligned** (plus **Still need review** / **Now aligned** when applicable).
    - Previously compliant tickets now flagged **Newly needs review** (missing `eu-central-1 OR eu-west-1`), and—if any ticket held an `APPROVED` or `PENDING` exception on v1—an explicit **Prior exceptions will be invalidated** warning plus an **Exception invalidated** badge on that ticket.
 4. **Activate Revision & Verify Stale / Superseded States:** Click **Activate new revision**.
    - At the top of **DecisionTrace Registry**, an explicit **`N issue check(s) are stale`** warning banner appears with a one-click **Recheck stale issues** action.
    - In **Issue checks**, affected prior scans show the **`Stale · policy updated`** badge and stale reason until rechecked.
    - In **Exceptions and audit** (and on the Jira issue panel), any prior `APPROVED`/`PENDING` exception from v1 displays a **`Superseded by policy update`** badge so reviewers immediately see why fresh approval is required.
-   - Click **Recheck stale issues** to refresh all project scans against v2.
+   - Click **Recheck stale issues** to refresh the visible project issues against v2 in your current session (without overwriting background trigger snapshots).
 
 ---
 
@@ -151,7 +151,7 @@ https://mcp.atlassian.com/forge/<APP_UUID>
 Use the DecisionTrace MCP tools (list-active-decisions and check-decision-conflicts) to run a draft-text advisory check on this proposed feature change against our active compliance policies before I open a pull request:
 "Add onboarding funnel worker that sends customer PII (email and user ID) to external event collector and Mixpanel, storing records with AES-256 encryption."
 Report the advisory verdict, exact evidence, missing controls, and Teamwork Graph contacts and Related teams. Then re-run check-decision-conflicts with this revised draft:
-"Publish internal onboarding analytics with synthetic identifiers (pseudonymization); keep customer PII encrypted at rest with AES-256 and KMS."
+"Publish internal onboarding analytics in eu-central-1 with synthetic identifiers (pseudonymization); keep customer PII encrypted at rest with AES-256 and KMS."
 ```
 
 *(Reference: [Rovo MCP setup for third-party AI clients](https://developer.atlassian.com/platform/forge/manifest-reference/modules/rovo-mcp/#connect-tools-to-third-party-ai-clients-preview))*
@@ -163,7 +163,7 @@ Report the advisory verdict, exact evidence, missing controls, and Teamwork Grap
 - **0:00–0:40 — Policy Registration:** Show `RFC-001` in Confluence; open **DecisionTrace Registry** → **Confluence import** → **Preview policy** → **Activate policy**.
 - **0:40–1:40 — Live Drift Detection & 2-Hop Teamwork Graph:** Save the conflicting Jira issue; show the trigger snapshot in **Issue checks**, open the **DecisionTrace** panel to highlight exact evidence, missing `kms`, and Teamwork Graph owners/contributors/**Related teams**.
 - **1:40–2:30 — Governed Exception Lifecycle & Remediation:** Click **Request exception**, show Separation of Duties + **Withdraw request** (or second-user **Approve**), then fix the issue description and click **Recheck issue** → **No drift found**.
-- **2:30–3:20 — Policy Revision Impact Preview & Stale/Superseded Visibility:** Tighten `RFC-001` in Confluence (`v1 → v2` with grouped `(eu-central-1 OR eu-west-1)`), open **Review source version** to showcase the **Policy-change impact preview** card (newly conflicting issues + invalidated prior exceptions), activate v2, and highlight **`Stale · policy updated`** + **`Superseded by policy update`** + one-click **Recheck stale issues**.
+- **2:30–3:20 — Policy Revision Impact Preview & Stale/Superseded Visibility:** Tighten `RFC-001` in Confluence (`v1 → v2` with grouped `eu-central-1 OR eu-west-1`), open **Review source version** to showcase the **Policy-change impact preview** card (newly conflicting issues + invalidated prior exceptions), activate v2, and highlight **`Stale · policy updated`** + **`Superseded by policy update`** + one-click **Recheck stale issues**.
 - **3:20–4:00 — Rovo Chat & Zero-Trust MCP Draft-Text Advisory Check:** Run **Try a conflicting draft** and **Try a compliant draft** in **Pre-PR check**, ask **DecisionTrace Guardian** in Rovo Chat, and run `check-decision-conflicts` from Claude Code / Cursor.
 
 Use synthetic data only and keep the public YouTube recording under five minutes ([Codegeist rules](https://codegeist2026.devpost.com/rules)).
@@ -174,7 +174,7 @@ Use synthetic data only and keep the public YouTube recording under five minutes
 
 - [ ] A fresh organization administrator installs the production link on `<YOUR_SITE>.atlassian.net` and connects Confluence following only this guide.
 - [ ] A non-admin can view and check visible issues; policy activation and reviewing another user's exception require configured roles.
-- [ ] Restricted or unreadable Confluence policies fail closed (401/unavailable) and surface an explicit **Partial policy coverage** warning banner.
+- [ ] HTTP `401` / Confluence unavailability fails closed (**Check unavailable**), while per-page `403`/`404` restrictions surface **Partial policy coverage** and return a non-green advisory (`shouldBlockPr: true`).
 - [ ] Updating a Confluence RFC surfaces a **Policy-change impact preview** (newly impacted issues + invalidated exceptions) before activation, marks prior scans **Stale · policy updated**, and tags outdated exceptions **Superseded by policy update**.
 - [ ] Teamwork Graph 2-hop accountability displays exact page owners, contributors, and **Related teams** scoped strictly to each cited policy page.
 - [ ] Rovo Chat (`DecisionTrace Guardian`), the in-Jira **Pre-PR check**, and an external MCP client (Claude Code / Cursor) return matching draft-text advisory verdicts on conflicting vs. revised drafts.

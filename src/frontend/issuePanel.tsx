@@ -57,6 +57,7 @@ interface IssueGovernanceResponse {
   canManagePolicies?: boolean;
   canResolveExceptionIds?: string[];
   withdrawableExceptionIds?: string[];
+  supersededDecisionIds?: string[];
   coverageNote?: string;
   error?: string;
 }
@@ -352,6 +353,7 @@ const IssuePanelApp = (): React.ReactElement => {
             canResolveExceptionIds: res.canResolveExceptionIds ?? current?.canResolveExceptionIds,
             withdrawableExceptionIds:
               res.withdrawableExceptionIds ?? current?.withdrawableExceptionIds,
+            supersededDecisionIds: res.supersededDecisionIds ?? current?.supersededDecisionIds,
             coverageNote: res.coverageNote ?? current?.coverageNote,
           }));
         } else {
@@ -429,6 +431,8 @@ const IssuePanelApp = (): React.ReactElement => {
   const viewerAccountId = state?.viewerAccountId;
   const reviewableExceptions = new Set(state?.canResolveExceptionIds);
   const withdrawableExceptions = new Set(state?.withdrawableExceptionIds);
+  const supersededDecisionIds = new Set(state?.supersededDecisionIds ?? []);
+  const nowMs = Date.now();
   const findingByDecisionId = new Map(
     (scan?.matchedDecisions ?? []).map((match) => [match.decisionId, match])
   );
@@ -616,14 +620,16 @@ const IssuePanelApp = (): React.ReactElement => {
             const isRequester = Boolean(
               viewerAccountId && exc.requestedByAccountId === viewerAccountId
             );
+            const isExpired = Boolean(exc.expiresAt && Date.parse(exc.expiresAt) <= nowMs);
             const activeFinding = findingByDecisionId.get(exc.decisionId);
             const isSupersededByPolicyUpdate =
               (exc.status === 'APPROVED' || exc.status === 'PENDING') &&
               !scan.activeExceptionIds.includes(exc.id) &&
               Boolean(
-                (activeFinding?.decisionRevision &&
-                  exc.decisionRevision &&
-                  exc.decisionRevision !== activeFinding.decisionRevision) ||
+                supersededDecisionIds.has(exc.decisionId) ||
+                  (activeFinding?.decisionRevision &&
+                    exc.decisionRevision &&
+                    exc.decisionRevision !== activeFinding.decisionRevision) ||
                   (!activeFinding &&
                     scan.matchedDecisions.some(
                       (match) =>
@@ -679,9 +685,13 @@ const IssuePanelApp = (): React.ReactElement => {
                   </Inline>
                   {exc.status === 'PENDING' && !canResolve && (
                     <Text size="small" color="color.text.subtle">
-                      {canWithdraw || isRequester
-                        ? 'Awaiting another reviewer (self-approval disabled)'
-                        : 'Awaiting policy owner or admin review'}
+                      {isSupersededByPolicyUpdate
+                        ? 'Superseded — request a fresh exception'
+                        : isExpired
+                          ? 'Expired'
+                          : canWithdraw || isRequester
+                            ? 'Awaiting another reviewer (self-approval disabled)'
+                            : 'Awaiting policy owner or admin review'}
                     </Text>
                   )}
                   <Text size="small">{exc.justification}</Text>

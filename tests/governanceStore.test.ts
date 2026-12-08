@@ -435,3 +435,64 @@ test('compactScanForStorage bounds payload size, preserves metadata, and strips 
   assert.deepEqual(tight.graphContext.teams, []);
   assert.deepEqual(tight.graphContext.pageOwners, []);
 });
+
+test('compactScanForStorage preserves all 35 allMatchedDecisionRefs even when matchedDecisions is truncated or squeezed under 4_000 bytes', () => {
+  const revision = '2026-12-08T00:00:00.000Z';
+  const findings: MatchedDecision[] = Array.from({ length: 35 }, (_, idx) => ({
+    decisionId: `dec-ref-${String(idx + 1).padStart(2, '0')}`,
+    decisionRevision: revision,
+    decisionTitle: `RFC-${idx + 1}: Policy ${'Z'.repeat(120)}`,
+    domain: 'DATA_PRIVACY',
+    severity: 'HIGH',
+    matchType: 'MISSING_REQUIRED_GUARDRAIL',
+    confidenceScore: 84,
+    matchedTopicTerms: ['pii', 'telemetry'],
+    matchedForbiddenTerms: [],
+    missingRequiredTerms: ['kms', 'aes-256'],
+    reason: 'Missing required encryption guardrails. '.repeat(20),
+  }));
+  const expectedRefs = findings.map(({ decisionId, decisionRevision }) => ({
+    decisionId,
+    decisionRevision,
+  }));
+
+  const scan: ScanResult = {
+    issueKey: 'FIN-135',
+    issueUpdatedAt: '2026-12-08T02:00:00.000Z',
+    status: 'CONFLICT',
+    matchedDecisions: findings,
+    activeExceptionIds: [],
+    exceptions: [],
+    graphContext: {
+      available: false,
+      source: 'REST_FALLBACK',
+      echoOk: false,
+      relatedPages: [],
+      relatedIssues: [],
+      teams: [],
+      pageOwners: [],
+      queriedAt: '2026-12-08T02:00:00.000Z',
+    },
+    evaluatedDecisionCount: 35,
+    registryVersion: '2026-12-08T01:30:00.000Z/rev-35',
+    reviewFingerprint: 'fp-35-findings',
+    evaluatorVersion: '2.0.0',
+    scannedAt: '2026-12-08T02:00:00.000Z',
+    triggeredBy: 'TRIGGER',
+  };
+
+  const defaultCompacted = compactScanForStorage(scan);
+  assert.ok(defaultCompacted.matchedDecisions.length <= 20);
+  assert.equal(defaultCompacted.findingsTruncated, true);
+  assert.equal(defaultCompacted.totalFindingCount, 35);
+  assert.equal(defaultCompacted.allMatchedDecisionRefs?.length, 35);
+  assert.deepEqual(defaultCompacted.allMatchedDecisionRefs, expectedRefs);
+
+  const squeezed = compactScanForStorage(scan, 4_000);
+  assert.ok(Buffer.byteLength(JSON.stringify(squeezed), 'utf8') <= 4_000);
+  assert.ok(squeezed.matchedDecisions.length <= 20);
+  assert.equal(squeezed.findingsTruncated, true);
+  assert.equal(squeezed.totalFindingCount, 35);
+  assert.equal(squeezed.allMatchedDecisionRefs?.length, 35);
+  assert.deepEqual(squeezed.allMatchedDecisionRefs, expectedRefs);
+});

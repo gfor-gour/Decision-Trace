@@ -2,6 +2,7 @@ import { getCurrentExceptions } from '../storage/decisionStore';
 import type { DecisionRecord, ExceptionRecord } from '../types';
 import { evaluateTextAgainstDecisions, isEvaluableDecision } from './decisionEngine';
 import { fetchRecentProjectIssues, type ProjectIssueSnapshot } from './jiraService';
+import { applyPolicyFields } from './policyWorkflow';
 import type { ParsedDecisionDraft } from './rfcParser';
 
 export type PolicyImpactCategory =
@@ -226,6 +227,12 @@ export function evaluatePolicyImpact(input: {
   };
 }
 
+export interface PolicyImpactResult {
+  impact?: PolicyImpactSummary;
+  unavailable?: boolean;
+  skippedReason?: string;
+}
+
 export async function buildConfluencePolicyImpact(options: {
   projectKey: string;
   preview: ParsedDecisionDraft & {
@@ -234,23 +241,39 @@ export async function buildConfluencePolicyImpact(options: {
     confluencePageVersion?: number;
     confluenceUrl?: string;
     ownerAccountId?: string;
+    existingDecisionId?: string;
+    existingDecisionRevision?: string;
     existingPageVersion?: number;
+    requiredControlsExceededLimit?: boolean;
   };
   existingDecision?: DecisionRecord;
   maxIssues?: number;
-}): Promise<PolicyImpactSummary | undefined> {
+}): Promise<PolicyImpactResult> {
+  if (
+    options.existingDecision &&
+    options.preview.confluencePageVersion !== undefined &&
+    options.existingDecision.confluencePageVersion === options.preview.confluencePageVersion
+  ) {
+    return { skippedReason: 'This source version is already active.' };
+  }
+
+  if (options.preview.requiredControlsExceededLimit) {
+    return {};
+  }
+
+  const normalizedPreview = applyPolicyFields(options.preview, {});
   const now = new Date().toISOString();
   const candidate: DecisionRecord = {
     id: options.existingDecision?.id ?? 'preview-candidate',
-    title: options.preview.title,
-    constraintSummary: options.preview.constraintSummary,
-    keywords: options.preview.keywords,
-    forbiddenTerms: options.preview.forbiddenTerms,
-    requiredTerms: options.preview.requiredTerms,
-    requiredControlGroups: options.preview.requiredControlGroups,
-    requiredControlMode: options.preview.requiredControlMode,
-    domain: options.preview.domain,
-    severity: options.preview.severity,
+    title: normalizedPreview.title,
+    constraintSummary: normalizedPreview.constraintSummary,
+    keywords: normalizedPreview.keywords,
+    forbiddenTerms: normalizedPreview.forbiddenTerms ?? [],
+    requiredTerms: normalizedPreview.requiredTerms ?? [],
+    requiredControlGroups: normalizedPreview.requiredControlGroups,
+    requiredControlMode: normalizedPreview.requiredControlMode,
+    domain: normalizedPreview.domain,
+    severity: normalizedPreview.severity,
     status: 'ACTIVE',
     ownerAccountId: options.preview.ownerAccountId,
     confluencePageId: options.preview.confluencePageId,
@@ -262,7 +285,7 @@ export async function buildConfluencePolicyImpact(options: {
   };
 
   if (!isEvaluableDecision(candidate)) {
-    return undefined;
+    return {};
   }
 
   const issueLimit = Math.max(1, Math.min(MAX_POLICY_IMPACT_ISSUES, options.maxIssues ?? 10));
@@ -271,7 +294,7 @@ export async function buildConfluencePolicyImpact(options: {
     projectIssues = await fetchRecentProjectIssues(options.projectKey, issueLimit);
   } catch (error) {
     console.warn('[policyImpactService] Unable to fetch project issues for policy impact preview:', error);
-    return undefined;
+    return { unavailable: true };
   }
 
   const currentExceptionsByIssue = new Map<string, ExceptionRecord[]>();
@@ -303,7 +326,7 @@ export async function buildConfluencePolicyImpact(options: {
       }
     } catch (error) {
       console.warn('[policyImpactService] Unable to load current exceptions for policy impact preview:', error);
-      return undefined;
+      return { unavailable: true };
     }
   }
 
@@ -315,12 +338,13 @@ export async function buildConfluencePolicyImpact(options: {
     currentExceptionsByIssue,
   });
 
-  if (summary.existingPageVersion === undefined && options.preview.existingPageVersion !== undefined) {
-    return {
-      ...summary,
-      existingPageVersion: options.preview.existingPageVersion,
-    };
-  }
+  const impact =
+    summary.existingPageVersion === undefined && options.preview.existingPageVersion !== undefined
+      ? {
+          ...summary,
+          existingPageVersion: options.preview.existingPageVersion,
+        }
+      : summary;
 
-  return summary;
+  return { impact };
 }

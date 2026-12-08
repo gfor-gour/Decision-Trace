@@ -36,7 +36,7 @@ flowchart LR
 | **Rule Engine** | [src/services/decisionEngine.ts](src/services/decisionEngine.ts) | 3-tier conflict detection (`FORBIDDEN_PATTERN`, `NEGATED_GUARDRAIL`, `MISSING_REQUIRED_GUARDRAIL`) with grouped `AND`/`OR` control evaluation, remediation-verb awareness, contraction/negation bypass detection, ambiguous-term scoping, and revision-pinned exception coverage. |
 | **2-Hop Teamwork Graph** | [src/services/teamworkGraphService.ts](src/services/teamworkGraphService.ts) | Named `api.asUser().requestTeamworkGraph(...)` queries traversing **Hop 1** (`confluencePageOwners` + `confluencePageContributors`) → **Hop 2** (`atlassianUserInTeams`), strictly isolated per Confluence page and resilient to partial Preview errors. |
 | **Scan Orchestrator** | [src/services/scanOrchestrator.ts](src/services/scanOrchestrator.ts) | Separates app-authorized background trigger snapshots from user-authorized live checks; tracks explicit scan freshness (`CURRENT`, `STALE_POLICY`, `STALE_ISSUE`), enforces compact KVS snapshot bounds, and keeps live personal Teamwork Graph data out of shared KVS snapshots. |
-| **Governance Authorization** | [src/services/governanceAuthorization.ts](src/services/governanceAuthorization.ts) | Enforces Jira identity, project visibility, Confluence page visibility (401 fail-closed with explicit **Partial policy coverage** warnings when source visibility cannot be verified), Jira administrator policy management, reviewer authorization, and requester-only withdrawal. |
+| **Governance Authorization** | [src/services/governanceAuthorization.ts](src/services/governanceAuthorization.ts) | Enforces Jira identity, project visibility, Confluence page visibility (HTTP `401` / Confluence unavailability fails closed as **Check unavailable**, while per-page `403`/`404` restrictions exclude unreadable policies, surface **Partial policy coverage**, and return a non-green advisory `shouldBlockPr: true`), Jira administrator policy management, reviewer authorization, and requester-only withdrawal. |
 | **Atomic Forge KVS** | [src/storage/decisionStore.ts](src/storage/decisionStore.ts) | Conditional `kvs.transact()` writes over the `governance-state` custom entity for policy indexes, compact trigger snapshots (`totalFindingCount` / `findingsTruncated`), 14-day exception scopes, and dual-indexed reverse-chronological audit logs, plus `kvs.batchGet` scan hydration. |
 | **Jira Native UI Kit** | [src/frontend/](src/frontend/) | Issue panel (`issuePanel.tsx`) and 5-tab project control center (`projectPage.tsx`: **Policies**, **Confluence import**, **Issue checks**, **Exceptions and audit**, **Pre-PR check**). |
 
@@ -46,8 +46,8 @@ flowchart LR
 
 ### 1. Bounded Policy-Change Impact Preview (*"What breaks when a compliance policy changes?"*)
 Before a Jira administrator activates a new Confluence RFC or refreshes an existing policy to a newer published version (`v1 → v2`), the **Confluence import** preview modal runs a bounded read-only impact preview against recent project issues:
-- Displays inline counters for **Evaluated issues**, **Newly need review**, **Prior exceptions invalidated**, and **Stay aligned**.
-- Flags revision-bound `APPROVED` or `PENDING` exceptions from the previous policy version with an explicit warning that prior approvals will **not** carry over after activation and will require fresh review.
+- Displays inline counters for **Evaluated issues**, **Newly need review**, **Prior exceptions invalidated**, and **Stay aligned** (plus **Still need review** / **Now aligned** when applicable).
+- Flags revision-bound `APPROVED` or `PENDING` exceptions from the previous policy version with an explicit warning that prior exceptions will **not** carry over after activation and will require fresh review.
 - Lists impacted Jira tickets with impact badges (**Exception invalidated**, **Newly needs review**, **Still needs review**, **Now aligned**) and concise drift reasons before any state is mutated.
 
 ### 2. Deterministic 3-Tier Drift Detection & Grouped `AND`/`OR` Controls
@@ -62,10 +62,10 @@ Before a Jira administrator activates a new Confluence RFC or refreshes an exist
 | **Exception approved** | All current findings are covered by a non-expired, independently approved exception for the exact issue content and policy revision. |
 | **No drift found** | No configured drift signals were detected across active policies visible to the caller. |
 | **No policies configured** | No active visible policies exist yet. |
-| **Check unavailable** | A required Jira or Confluence read did not complete reliably. |
-| **Stale · policy updated** / **Stale · issue edited** | Stored project scan predates an active policy change or Jira issue edit; a top warning banner offers one-click **Recheck stale issues**. |
+| **Check unavailable** | A required Jira or Confluence read did not complete reliably (including HTTP `401` / Confluence unavailability, which fails closed). |
+| **Stale · policy updated** / **Stale · issue edited** | Stored project scan predates an active policy change or Jira issue edit; a top warning banner offers one-click **Recheck stale issues** (refreshing visible issues in the current session). |
 | **Superseded by policy update** | An existing `APPROVED` or `PENDING` exception is pinned to an older policy revision and no longer covers the tightened active rule. |
-| **Partial policy coverage** | Fail-closed warning shown when Confluence returns 401/unavailable for one or more source pages so callers know evaluation coverage is partial. |
+| **Partial policy coverage** | Warning shown when per-page `403`/`404` Confluence restrictions exclude one or more source pages; draft-text/MCP advisories also return a non-green recommendation (`shouldBlockPr: true`). |
 
 ### 3. 2-Hop Teamwork Graph Accountability
 For every Confluence RFC cited in a finding or active in the registry, DecisionTrace resolves live accountability as the signed-in user:
@@ -82,7 +82,7 @@ Ownership, contributors, and **Related teams** badges stay strictly scoped to th
 
 ### 5. Draft-Text Advisory Checks & Zero-Trust Read-Only Atlassian MCP (`rovo:mcp`)
 Both the in-Jira **Pre-PR check** tab and external AI coding clients (Claude Code, Cursor, etc.) via Atlassian's Forge MCP gateway (`https://mcp.atlassian.com/forge/<APP_UUID>`) run **deterministic draft-text advisory checks** on pasted design specifications, ticket drafts, or proposed change summaries (not source-code AST or full git diff parsers), with **read-only advisory access only**:
-- `check-decision-conflicts` — Evaluates a Jira issue, raw `specText` draft, or both against active policies visible to the authenticated user (returning `coverageNote` when visibility is partial).
+- `check-decision-conflicts` — Evaluates a Jira issue, raw `specText` draft, or both against active policies visible to the authenticated user (failing closed on HTTP `401`/Confluence unavailability, and returning `coverageNote` with `shouldBlockPr: true` on per-page `403`/`404` partial coverage).
 - `list-active-decisions` — Lists active organizational guardrails visible to the caller, filterable by domain(s) and severity(ies).
 
 Mutating actions (`register-decision`, `request-decision-exception`) remain restricted to the in-product **DecisionTrace Guardian** Rovo Agent and authorized Jira UI flows.
@@ -99,7 +99,7 @@ Declared in [manifest.yml](manifest.yml):
 | `read:jira-work` | Read Jira issue content, project metadata, and caller permissions (`BROWSE_PROJECTS`, `ADMINISTER`). |
 | `write:jira-work` | Post governance exception & acknowledgement audit comments on Jira issues. |
 | `read:jira-user` | Resolve the current Jira user identity for audit attribution and Separation of Duties. |
-| `read:page:confluence` | Fetch published Confluence RFC pages, versions, and verify caller page visibility (401 fail-closed). |
+| `read:page:confluence` | Fetch published Confluence RFC pages, versions, and verify caller page visibility (HTTP `401`/unavailable fails closed; per-page `403`/`404` surfaces **Partial policy coverage**). |
 | `read:space:confluence` | Resolve optional Confluence space keys when browsing RFC pages to import. |
 | `read:graph:user:atlassian` | Resolve Atlassian user identity nodes in Teamwork Graph queries. |
 | `read:graph:page:confluence` | Query `confluencePageOwners` and `confluencePageContributors` (Hop 1). |

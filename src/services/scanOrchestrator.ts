@@ -29,6 +29,8 @@ export interface ScanIssueOptions {
   preloadedIssue?: JiraIssueDetails;
   /** Only pass decisions already authorized for the caller. */
   preloadedDecisions?: DecisionRecord[];
+  /** Optional additional visible decision IDs (e.g. superseded decisions) whose exception history may be shown. */
+  visibleHistoryDecisionIds?: Set<string>;
   /** Optional partial-coverage notice paired with preloadedDecisions. */
   coverageNote?: string;
   /** Read-only checks from Jira, Rovo or MCP never publish shared snapshots. */
@@ -92,7 +94,11 @@ export async function scanJiraIssueForDrift(
     : evaluation;
   const visibleDecisionIds = new Set(activeDecisions.map((decision) => decision.id));
   const exceptionsById = new Map(history
-    .filter((exception) => visibleDecisionIds.has(exception.decisionId))
+    .filter(
+      (exception) =>
+        visibleDecisionIds.has(exception.decisionId) ||
+        Boolean(options.visibleHistoryDecisionIds?.has(exception.decisionId))
+    )
     .map((exception) => [exception.id, exception]));
   for (const exception of currentExceptions) exceptionsById.set(exception.id, exception);
 
@@ -111,6 +117,10 @@ export async function scanJiraIssueForDrift(
     status: verdict.status,
     exceptionState: verdict.exceptionState,
     matchedDecisions,
+    allMatchedDecisionRefs: matchedDecisions.map((m) => ({
+      decisionId: m.decisionId,
+      ...(m.decisionRevision !== undefined ? { decisionRevision: m.decisionRevision } : {}),
+    })),
     totalFindingCount: matchedDecisions.length,
     freshness: 'CURRENT',
     ...(coverageNote ? { coverageNote } : {}),

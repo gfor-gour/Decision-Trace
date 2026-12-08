@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import { describe, it } from 'node:test';
 import api from '@forge/api';
+import { kvs } from '@forge/kvs';
 import {
   enrichPolicyFindings,
   fetchGovernanceGraphOverview,
@@ -113,6 +114,43 @@ describe('Policy Workflow Field Normalization (applyPolicyFields)', () => {
     assert.equal(overridden.severity, 'HIGH');
     assert.deepEqual(overridden.forbiddenTerms, ['mixpanel', 'segment']);
     assert.deepEqual(overridden.requiredTerms, ['vault', 'tokenization']);
+  });
+
+  it('rejects a required control group with 9 alternatives by throwing GovernanceError instead of truncating', async () => {
+    const { applyPolicyFields } = await loadPolicyWorkflow();
+    const { GovernanceError } = await loadSrcModule<
+      typeof import('../src/services/governanceAuthorization.ts')
+    >('../src/services/governanceAuthorization.ts');
+
+    const nineAlternatives =
+      'ctrl-1 OR ctrl-2 OR ctrl-3 OR ctrl-4 OR ctrl-5 OR ctrl-6 OR ctrl-7 OR ctrl-8 OR ctrl-9';
+
+    assert.throws(
+      () => applyPolicyFields(baseDefaults, { requiredTerms: nineAlternatives }),
+      (error: unknown) => {
+        assert.ok(error instanceof GovernanceError);
+        assert.match(error.message, /up to 8 alternatives/i);
+        return true;
+      }
+    );
+
+    assert.throws(
+      () =>
+        applyPolicyFields(
+          {
+            ...baseDefaults,
+            requiredControlGroups: [
+              ['ctrl-1', 'ctrl-2', 'ctrl-3', 'ctrl-4', 'ctrl-5', 'ctrl-6', 'ctrl-7', 'ctrl-8', 'ctrl-9'],
+            ],
+          },
+          {}
+        ),
+      (error: unknown) => {
+        assert.ok(error instanceof GovernanceError);
+        assert.match(error.message, /up to 8 alternatives/i);
+        return true;
+      }
+    );
   });
 });
 
@@ -500,6 +538,26 @@ describe('Jira Issue Drift Trigger Filtering (shouldScanTriggerEvent)', () => {
     });
     assert.deepEqual(created, { scan: true });
   });
+
+  it('scans updated issues on singular Component field without fieldId and on changelog items missing both field and fieldId', async () => {
+    const { shouldScanTriggerEvent } = await loadSrcModule<
+      typeof import('../src/triggers/issueDriftTrigger.ts')
+    >('../src/triggers/issueDriftTrigger.ts');
+
+    const singularComponent = shouldScanTriggerEvent({
+      eventType: 'avi:jira:updated:issue',
+      issue: { key: 'FIN-7' },
+      changelog: { items: [{ field: 'Component' }] },
+    });
+    assert.deepEqual(singularComponent, { scan: true });
+
+    const unidentifiedItem = shouldScanTriggerEvent({
+      eventType: 'avi:jira:updated:issue',
+      issue: { key: 'FIN-8' },
+      changelog: { items: [{}] },
+    });
+    assert.deepEqual(unidentifiedItem, { scan: true });
+  });
 });
 
 describe('Confluence Visibility Check (listVisibleConfluencePageIdsDetailed)', () => {
@@ -567,5 +625,99 @@ describe('Confluence Visibility Check (listVisibleConfluencePageIdsDetailed)', (
     const result = await listVisibleConfluencePageIdsDetailed(['101', '102']);
     assert.deepEqual(result.visibleIds, new Set(['101']));
     assert.equal(result.restricted, true);
+  });
+});
+
+describe('Pre-PR Drift Action (checkDecisionConflicts)', () => {
+  it('returns advisory UNAVAILABLE and shouldBlockPr true with coverageNote when Confluence returns HTTP 403 and only a manual policy matches', async (t) => {
+    const { handler } = await loadSrcModule<
+      typeof import('../src/actions/checkDecisionConflicts.ts')
+    >('../src/actions/checkDecisionConflicts.ts');
+
+    const manualKmsPolicy: DecisionRecord = {
+      id: 'dec-manual-kms-01',
+      title: 'Manual KMS Encryption Standard',
+      constraintSummary: 'All customer PII must be encrypted using KMS.',
+      keywords: ['pii', 'customer data'],
+      forbiddenTerms: [],
+      requiredTerms: ['kms'],
+      requiredControlMode: 'ALL',
+      domain: 'DATA_PRIVACY',
+      severity: 'HIGH',
+      status: 'ACTIVE',
+      createdAt: NOW,
+      updatedAt: NOW,
+    };
+
+    const confluenceMixpanelPolicy: DecisionRecord = {
+      id: 'dec-conf-mixpanel-02',
+      title: 'RFC-201: Prohibit Mixpanel Analytics for PII',
+      constraintSummary: 'Customer PII must never be streamed to Mixpanel.',
+      keywords: ['pii', 'customer data'],
+      forbiddenTerms: ['mixpanel'],
+      requiredTerms: [],
+      domain: 'DATA_PRIVACY',
+      severity: 'HIGH',
+      status: 'ACTIVE',
+      confluencePageId: '201001',
+      confluencePageVersion: 1,
+      confluenceUrl: 'https://example.atlassian.net/wiki/spaces/COMP/pages/201001',
+      createdAt: NOW,
+      updatedAt: NOW,
+    };
+
+    const storedDecisions = new Map<string, DecisionRecord>([
+      [`decision:${manualKmsPolicy.id}`, manualKmsPolicy],
+      [`decision:${confluenceMixpanelPolicy.id}`, confluenceMixpanelPolicy],
+    ]);
+
+    const transport = kvs['storageApi'];
+    t.mock.method(console, 'warn', () => undefined);
+    t.mock.method(transport, 'getEntity', async () => ({
+      token: '2026-12-08T00:00:00.000Z/rev-1',
+      activeIds: [manualKmsPolicy.id, confluenceMixpanelPolicy.id],
+    }));
+    t.mock.method(
+      transport,
+      'batchGet',
+      async (items: Array<{ key: string }>) => ({
+        successfulKeys: items.flatMap((item) => {
+          const value = storedDecisions.get(item.key);
+          return value ? [{ key: item.key, value }] : [];
+        }),
+        failedKeys: [],
+      })
+    );
+
+    const mockedUserClient = {
+      requestJira: async () => ({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => ({ accountId: 'acc-dev-1', displayName: 'Jordan Lee' }),
+      }),
+      requestConfluence: async () => ({
+        ok: false,
+        status: 403,
+        headers: new Headers(),
+        json: async () => ({ message: 'Forbidden' }),
+      }),
+    } as unknown as ReturnType<typeof api.asUser>;
+    t.mock.method(api, 'asUser', () => mockedUserClient);
+
+    const result = await handler({
+      title: 'Add onboarding analytics pipeline',
+      specText: 'Encrypt customer PII via KMS and stream onboarding events to Mixpanel.',
+    });
+
+    assert.equal(result.evaluatedDecisionCount, 1);
+    assert.equal(result.conflictCount, 0);
+    assert.notEqual(result.advisory, 'NO_DRIFT');
+    assert.equal(result.advisory, 'UNAVAILABLE');
+    assert.equal(result.shouldBlockPr, true);
+    assert.equal(result.success, false);
+    assert.ok(result.coverageNote, 'coverageNote must be populated when Confluence pages are hidden');
+    assert.ok(result.coverageNote.includes('Partial policy coverage'));
+    assert.ok(result.recommendedAction.includes('Verify Confluence read permissions'));
   });
 });

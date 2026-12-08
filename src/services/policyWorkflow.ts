@@ -8,7 +8,14 @@ import {
 import type { CreateDecisionInput, RequiredControlMode } from '../types';
 import { fetchConfluencePageById } from './confluenceService';
 import { GovernanceError, requirePolicyAdministrator } from './governanceAuthorization';
-import { normalizeDomain, normalizeSeverity, parseConfluenceRfcToDecision } from './rfcParser';
+import {
+  MAX_ALTERNATIVES_PER_GROUP,
+  MAX_REQUIRED_CONTROL_GROUPS,
+  normalizeDomain,
+  normalizeRequiredControlGroups,
+  normalizeSeverity,
+  parseConfluenceRfcToDecision,
+} from './rfcParser';
 
 export interface PolicyFields {
   title?: string;
@@ -43,20 +50,24 @@ function hasExplicitControlMode(raw: unknown): boolean {
   return mode === 'ANY' || mode === 'ALL';
 }
 
-function flattenUniqueTerms(groups: string[][]): string[] {
-  const seen = new Set<string>();
-  const flat: string[] = [];
-  for (const group of groups) {
-    for (const term of group) {
-      const normalized = term.trim();
-      const key = normalized.toLowerCase();
-      if (normalized && !seen.has(key)) {
-        seen.add(key);
-        flat.push(normalized);
-      }
-    }
+function stripWrappingParens(value: string): string {
+  return value.trim().replace(/^\(+|\)+$/g, '').trim();
+}
+
+function assertNormalizedControlGroups(groups: string[][]): {
+  requiredTerms: string[];
+  requiredControlGroups?: string[][];
+} {
+  const normalized = normalizeRequiredControlGroups(groups);
+  if (normalized.truncated) {
+    throw new GovernanceError(
+      `Policies support at most ${MAX_REQUIRED_CONTROL_GROUPS} required control groups with up to ${MAX_ALTERNATIVES_PER_GROUP} alternatives each.`
+    );
   }
-  return flat;
+  return {
+    requiredTerms: normalized.flatTerms,
+    requiredControlGroups: normalized.groups.length > 0 ? normalized.groups : undefined,
+  };
 }
 
 export function parseRequiredControlGroups(
@@ -74,81 +85,77 @@ export function parseRequiredControlGroups(
   const text = sanitizeBoundedText(raw, 2500);
   if (text) {
     const parsedGroups: string[][] = [];
-    for (const rawEntry of text.split(/[,;]/)) {
-      const entry = rawEntry.trim();
+    for (const rawEntry of text.split(/[,;]|\s+and\s+/i)) {
+      const entry = stripWrappingParens(rawEntry);
       if (!entry) continue;
       const parts = entry
         .split(/\s*\|\s*|\s+\bor\b\s+/i)
-        .map((term) => term.trim())
+        .map((term) => stripWrappingParens(term))
         .filter(Boolean);
-      const uniqueGroup: string[] = [];
-      const seenInGroup = new Set<string>();
-      for (const part of parts) {
-        const key = part.toLowerCase();
-        if (!seenInGroup.has(key)) {
-          seenInGroup.add(key);
-          uniqueGroup.push(part);
-        }
-      }
-      if (uniqueGroup.length > 0) {
-        parsedGroups.push(uniqueGroup);
+      if (parts.length > 0) {
+        parsedGroups.push(parts);
       }
     }
 
-    const flatTerms = flattenUniqueTerms(parsedGroups);
-    if (flatTerms.length === 0) {
+    const initial = assertNormalizedControlGroups(parsedGroups);
+    const canonicalGroups = initial.requiredControlGroups ?? [];
+    if (canonicalGroups.length === 0) {
       return { requiredTerms: [], requiredControlGroups: undefined, requiredControlMode: mode };
     }
-    const hasNestedGroup = parsedGroups.some((group) => group.length > 1);
+    const hasNestedGroup = canonicalGroups.some((group) => group.length > 1);
     if (hasNestedGroup) {
       return {
-        requiredTerms: flatTerms,
-        requiredControlGroups: parsedGroups,
-        requiredControlMode: parsedGroups.length === 1 ? 'ANY' : 'ALL',
+        requiredTerms: initial.requiredTerms,
+        requiredControlGroups: canonicalGroups,
+        requiredControlMode: canonicalGroups.length === 1 ? 'ANY' : 'ALL',
       };
     }
     if (mode === 'ANY') {
+      const collapsed = assertNormalizedControlGroups([initial.requiredTerms]);
       return {
-        requiredTerms: flatTerms,
-        requiredControlGroups: [flatTerms],
+        requiredTerms: collapsed.requiredTerms,
+        requiredControlGroups: collapsed.requiredControlGroups,
         requiredControlMode: 'ANY',
       };
     }
     return {
-      requiredTerms: flatTerms,
-      requiredControlGroups: parsedGroups,
+      requiredTerms: initial.requiredTerms,
+      requiredControlGroups: canonicalGroups,
       requiredControlMode: 'ALL',
     };
   }
 
   const cleanedFallbackGroups = (fallbackGroups ?? [])
-    .map((group) => group.map((term) => term.trim()).filter(Boolean))
+    .map((group) => group.map((term) => stripWrappingParens(term)).filter(Boolean))
     .filter((group) => group.length > 0);
-  const cleanedFallbackTerms = fallbackTerms.map((term) => term.trim()).filter(Boolean);
+  const cleanedFallbackTerms = fallbackTerms
+    .map((term) => stripWrappingParens(term))
+    .filter(Boolean);
 
   if (explicitModeOverride && mode !== fallbackMode) {
-    const baseTerms =
-      cleanedFallbackTerms.length > 0
-        ? cleanedFallbackTerms
-        : flattenUniqueTerms(cleanedFallbackGroups);
+    const baseNormalized =
+      cleanedFallbackGroups.length > 0
+        ? assertNormalizedControlGroups(cleanedFallbackGroups)
+        : assertNormalizedControlGroups(cleanedFallbackTerms.map((term) => [term]));
+    const baseTerms = baseNormalized.requiredTerms;
     if (baseTerms.length === 0) {
       return { requiredTerms: [], requiredControlGroups: undefined, requiredControlMode: mode };
     }
+    const rebuilt = assertNormalizedControlGroups(
+      mode === 'ANY' ? [baseTerms] : baseTerms.map((term) => [term])
+    );
     return {
-      requiredTerms: baseTerms,
-      requiredControlGroups: mode === 'ANY' ? [baseTerms] : baseTerms.map((term) => [term]),
+      requiredTerms: rebuilt.requiredTerms,
+      requiredControlGroups: rebuilt.requiredControlGroups,
       requiredControlMode: mode,
     };
   }
 
   if (cleanedFallbackGroups.length > 0) {
-    const flatTerms =
-      cleanedFallbackTerms.length > 0
-        ? cleanedFallbackTerms
-        : flattenUniqueTerms(cleanedFallbackGroups);
+    const normalized = assertNormalizedControlGroups(cleanedFallbackGroups);
     return {
-      requiredTerms: flatTerms,
-      requiredControlGroups: cleanedFallbackGroups,
+      requiredTerms: normalized.requiredTerms,
+      requiredControlGroups: normalized.requiredControlGroups,
       requiredControlMode: mode,
     };
   }
@@ -157,10 +164,12 @@ export function parseRequiredControlGroups(
     return { requiredTerms: [], requiredControlGroups: undefined, requiredControlMode: mode };
   }
 
+  const normalized = assertNormalizedControlGroups(
+    mode === 'ANY' ? [cleanedFallbackTerms] : cleanedFallbackTerms.map((term) => [term])
+  );
   return {
-    requiredTerms: cleanedFallbackTerms,
-    requiredControlGroups:
-      mode === 'ANY' ? [cleanedFallbackTerms] : cleanedFallbackTerms.map((term) => [term]),
+    requiredTerms: normalized.requiredTerms,
+    requiredControlGroups: normalized.requiredControlGroups,
     requiredControlMode: mode,
   };
 }
@@ -216,7 +225,9 @@ export async function fetchPolicyPreview(pageId: string) {
     confluencePageVersion: page.versionNumber,
     ownerAccountId: existing?.confluencePageVersion ? existing.ownerAccountId ?? page.ownerAccountId : page.ownerAccountId,
     existingDecisionId: existing?.id,
+    existingDecisionRevision: existing?.updatedAt,
     existingPageVersion: existing?.confluencePageVersion,
+    requiredControlsExceededLimit: parsed.requiredControlsExceededLimit,
   };
   return { preview, existing };
 }
@@ -224,6 +235,8 @@ export async function fetchPolicyPreview(pageId: string) {
 export async function registerPolicy(input: PolicyFields & {
   pageId?: string;
   expectedPageVersion?: number;
+  expectedExistingDecisionId?: string | null;
+  expectedExistingDecisionRevision?: string;
   refresh?: boolean;
   issueKey?: string;
   source: string;
@@ -240,6 +253,24 @@ export async function registerPolicy(input: PolicyFields & {
     if (input.expectedPageVersion !== undefined && input.expectedPageVersion !== preview.confluencePageVersion) {
       throw new GovernanceError('The Confluence page changed. Preview it again before activating the policy.');
     }
+    if (input.expectedExistingDecisionId !== undefined) {
+      const actualExistingId = existing?.id ?? null;
+      const revisionMismatch = Boolean(
+        existing &&
+        input.expectedExistingDecisionRevision &&
+        existing.updatedAt !== input.expectedExistingDecisionRevision
+      );
+      if (actualExistingId !== input.expectedExistingDecisionId || revisionMismatch) {
+        throw new GovernanceError(
+          'The active policy baseline changed since your preview. Preview again before activating.'
+        );
+      }
+    }
+    if (preview.requiredControlsExceededLimit && !sanitizeBoundedText(input.requiredTerms, 2500)) {
+      throw new GovernanceError(
+        `This RFC defines more than ${MAX_REQUIRED_CONTROL_GROUPS} required control groups or ${MAX_ALTERNATIVES_PER_GROUP} alternatives per group. Simplify the required controls before activating.`
+      );
+    }
     if (existing && !input.refresh) return { decision: existing, created: false, actor };
     if (existing && (!preview.confluencePageVersion ||
       (existing.confluencePageVersion && preview.confluencePageVersion <= existing.confluencePageVersion))) {
@@ -254,8 +285,14 @@ export async function registerPolicy(input: PolicyFields & {
     }
     const confluenceUrl = validateSafeConfluenceUrl(input.confluenceUrl);
     if (input.confluenceUrl && !confluenceUrl) throw new GovernanceError('Enter a valid HTTPS source link.');
+    const parsedManual = parseConfluenceRfcToDecision(title, constraintSummary);
+    if (parsedManual.requiredControlsExceededLimit && !sanitizeBoundedText(input.requiredTerms, 2500)) {
+      throw new GovernanceError(
+        `This policy defines more than ${MAX_REQUIRED_CONTROL_GROUPS} required control groups or ${MAX_ALTERNATIVES_PER_GROUP} alternatives per group. Simplify the required controls before activating.`
+      );
+    }
     defaults = {
-      ...parseConfluenceRfcToDecision(title, constraintSummary),
+      ...parsedManual,
       title,
       constraintSummary,
       ownerAccountId: actor.accountId,
