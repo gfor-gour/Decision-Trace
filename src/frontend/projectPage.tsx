@@ -1777,7 +1777,9 @@ const ProjectPageApp = (): React.ReactElement => {
                           ? 'Activate a policy in the registry before evaluating this draft.'
                           : simulationStatus === 'UNSCANNED'
                             ? 'Retry when the relevant policies are available.'
-                            : `Checked ${simResult.evaluatedDecisionCount ?? 0} active policies against the draft text. Review this advisory result before opening a pull request.`}
+                            : `Checked ${simResult.evaluatedDecisionCount ?? 0} active ${
+                                (simResult.evaluatedDecisionCount ?? 0) === 1 ? 'policy' : 'policies'
+                              } against the draft text. Review this advisory result before opening a pull request.`}
                       </Text>
                     </SectionMessage>
 

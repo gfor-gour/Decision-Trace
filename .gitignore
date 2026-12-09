@@ -21,3 +21,8 @@ npm-debug.log*
 Thumbs.db
 .vscode/
 .idea/
+
+# Personal / internal development docs (local-only)
+docs/01_HACKATHON_REQUIREMENTS.md
+docs/02_DECISIONTRACE_PLAN.md
+docs/BUILD_LOG.md

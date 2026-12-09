@@ -178,7 +178,7 @@ Use synthetic data only and keep the public YouTube recording under five minutes
 
 ---
 
-## Pre-Submission Verification Checklist
+## End-to-End Verification Checklist
 
 - [ ] A fresh organization administrator installs the production link on `<YOUR_SITE>.atlassian.net` and connects Confluence following only this guide.
 - [ ] On a fresh site (`0` policies), **Load starter policies** loads all 3 starter guardrails with **`Starter pack`** lozenges, and **Archive starter policies** atomically supersedes only starter policies (`DECISION_SUPERSEDED` audit events) without affecting Confluence-linked or manual policies.
