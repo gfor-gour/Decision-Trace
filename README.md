@@ -109,7 +109,7 @@ Declared in [manifest.yml](manifest.yml):
 
 ## Develop & Verify
 
-Requires **Node.js `>= 22.18.0`** (LTS) and the **Forge CLI**.
+Requires **Node.js `>= 22.23.4`** (`22.x` or `24.x` LTS) and **`@forge/cli@16+`**.
 
 ```sh
 npm ci --ignore-scripts
@@ -118,22 +118,6 @@ npm test
 npm run lint
 ```
 
+- **Rovo Metadata (`app.rovo`):** Configured live in [manifest.yml](manifest.yml) (`tag: dectrace`, description, keywords) ahead of Atlassian's January 5, 2027 enforcement date — `forge lint` passes with **0 errors and 0 warnings**.
 - **Site placeholders:** Keep personal site credentials exclusively in gitignored `.env.local` (`https://<YOUR_SITE>.atlassian.net`); never commit tokens, emails, or account IDs.
 - **Deployment:** Jira is the required primary app and Confluence is the optional companion app on the same site. See [docs/JUDGE_SETUP_GUIDE.md](docs/JUDGE_SETUP_GUIDE.md) for installation, the Policy Revision Impact Preview walkthrough, demo scripts, Rovo prompts, and MCP configuration, and [docs/BUILD_LOG.md](docs/BUILD_LOG.md) for the full engineering and audit log.
-- **Upcoming Forge `app.rovo` Metadata (Enforcement Jan 5, 2027):** Once running Node `>= 22.23.4` with `@forge/cli@15+` (and once the Forge schema validator accepts `app.rovo`), add this ready-to-paste block under `app:` in `manifest.yml`:
-
-```yaml
-app:
-  id: ari:cloud:ecosystem::app/<APP_UUID>
-  runtime:
-    name: nodejs22.x
-  rovo:
-    tag: dectrace
-    description: Deterministic Confluence RFC compliance drift detection, policy-change impact preview, and 2-hop Teamwork Graph accountability for Jira.
-    keywords:
-      - compliance
-      - governance
-      - fintech
-      - healthtech
-      - rfc
-```

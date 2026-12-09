@@ -254,4 +254,13 @@ app:
             type: any
   runtime:
     name: nodejs22.x
+  rovo:
+    tag: dectrace
+    description: Deterministic Confluence RFC drift detection, policy impact preview, and Teamwork Graph governance.
+    keywords:
+      - compliance
+      - governance
+      - fintech
+      - healthtech
+      - rfc
   id: ari:cloud:ecosystem::app/aded0d23-7c57-4746-8e35-17565709cf97

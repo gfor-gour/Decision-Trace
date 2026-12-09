@@ -195,23 +195,8 @@ Two independent adversarial audits (Codex `gpt-6.2-sol` + Antigravity Auditor) r
 | `npm run typecheck` | **PASS** (0 errors) |
 | `npm test` | **PASS** (80/80 tests across 10 suites) |
 
-### Ready-to-Paste `app.rovo` Manifest Metadata (Ahead of Jan 5, 2027 Enforcement)
-Once running **Node `>= 22.23.4`** with **`@forge/cli@15+`** (and once the released Forge manifest validator accepts `app.rovo`), paste this block under `app:` in `manifest.yml`:
+## 10. Priority 1 — Node 24.24.0 LTS, `@forge/cli@16.1.0` & Live `app.rovo` Manifest Compliance
 
-```yaml
-app:
-  id: ari:cloud:ecosystem::app/<APP_UUID>
-  runtime:
-    name: nodejs22.x
-  rovo:
-    tag: dectrace
-    description: Deterministic Confluence RFC compliance drift detection, policy-change impact preview, and 2-hop Teamwork Graph accountability for Jira.
-    keywords:
-      - compliance
-      - governance
-      - fintech
-      - healthtech
-      - rfc
-```
-
-
+- Upgraded the local build/deployment toolchain to SHA-256-verified **Node.js `v24.24.0` LTS** and **`@forge/cli@16.1.0`** (updated `package.json` `engines.node` to `>=22.23.4`).
+- Added the required `app.rovo` metadata block (`tag: dectrace`, concise description, 5 domain keywords) directly to `manifest.yml` ahead of Atlassian's January 5, 2027 enforcement deadline.
+- Verified **`forge lint` passes with `No issues found.` (0 errors, 0 warnings)**, `npm run typecheck` passes with 0 errors, and all **80 / 80 tests** pass on Node `v24.24.0`.
