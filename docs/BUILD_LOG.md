@@ -21,7 +21,7 @@ This log documents every major engineering decision, security verification, impl
 
 The existing development app was registered and deployed before this pass. Its separate Jira and Confluence installations were confirmed with a read-only CLI listing. The updated working tree has no cloud deployment yet. Plan the [compatibility migration](https://developer.atlassian.com/platform/forge/migrating-a-forge-app-to-support-multiple-atlassian-apps/) before touching the legacy standalone Confluence installation. Then follow the [judge setup guide](JUDGE_SETUP_GUIDE.md) for live verification and distribution.
 
-Forge has announced that enforcement of `app.rovo` metadata begins January 5, 2027. The released manifest validator bundled with CLI 16.1.0 still rejects the field as unknown. The submitted manifest currently uses the schema accepted by the released tooling. Recheck support before the judging period and add the metadata once the release accepts it. [Atlassian changelog](https://developer.atlassian.com/changelog/?rl_entry=dab417a114a8)
+Forge has announced that enforcement of `app.rovo` metadata begins January 5, 2027. The released manifest validator bundled with CLI 16.1.0 still rejects the field as unknown. The submitted manifest currently uses the schema accepted by the released tooling. Recheck support before the judging period and add the metadata once the release accepts it. [Atlassian changelog](https://developer.atlassian.com/changelog/?rl_entry=dab417a114a8) *(Superseded by Section 10: upgraded to Node v24.24.0 + @forge/cli@16.1.0 with live app.rovo passing `forge lint` with 0 errors and 0 warnings.)*
 
 ---
 
@@ -56,7 +56,7 @@ Forge has announced that enforcement of `app.rovo` metadata begins January 5, 20
 2. **Teamwork Graph Curated Queries & Live Schema:** Uses `api.asUser().requestTeamworkGraph(query, variables)` (never `asApp()`) with Atlassian's curated GraphQL queries (`echo`, `atlassianUserRecentlyViewed`, `atlassianUserInTeams`, `atlassianUserAssignedJiraWorkItems`, `confluencePageOwners`). Live schema fields verified: `ConfluencePage.webUrl`, `JiraWorkItem.{key,summary,webUrl}`, `AtlassianUser.{accountId,name}`. Includes transparent Confluence REST v2 fallback when TWG owner attribution is unavailable.
 3. **Jira Trigger Payload Behavior:** `avi:jira:created:issue` and `avi:jira:updated:issue` omit `issue.fields.description`. Our trigger fetches full issue details via `api.asApp().requestJira(...)` and declares `filter.ignoreSelf: true` to prevent infinite loops.
 4. **Manifest Constraints Caught via Local `@forge/manifest` `FullValidationProcessor`:**
-   - Forge CLI `14.2.0` schema does not accept `app.rovo` yet (`app should NOT have additional property 'rovo'`), so `app.rovo` is omitted for `14.2.0` compatibility. *(Optional upgrade note: if you upgrade Node to `>= 22.23.4` and `@forge/cli@16.1.0` before Jan 5, 2027, you can add `app.rovo` with `tag: dectrace`, `description`, and `keywords`.)*
+   - Forge CLI `14.2.0` schema does not accept `app.rovo` yet (`app should NOT have additional property 'rovo'`), so `app.rovo` is omitted for `14.2.0` compatibility. *(Optional upgrade note: if you upgrade Node to `>= 22.23.4` and `@forge/cli@16.1.0` before Jan 5, 2027, you can add `app.rovo` with `tag: dectrace`, `description`, and `keywords`.)* *(Superseded by Section 10: upgraded to Node v24.24.0 + @forge/cli@16.1.0 with live app.rovo passing `forge lint` with 0 errors and 0 warnings.)*
    - Shortened `check-decision-conflicts` action description to stay within Forge's **255-character** action description limit.
    - Renamed action function keys (`fn-register-decision`, `fn-check-conflicts`, `fn-request-exception`, `fn-list-decisions`) to stay within Forge's **23-character** function key limit.
 
@@ -215,4 +215,31 @@ Two independent adversarial audits (Codex `gpt-6.2-sol` + Antigravity Auditor) r
 - Fixed a real-world false positive surfaced during QA in `src/services/decisionEngine.ts`: added bounded `REMEDIATION_COORDINATED_BEFORE` handling so coordinated avoidance/remediation phrases (e.g. `"without using any external event collector or Mixpanel"` or `"remove Mixpanel, Segment, and Google Analytics"`) do not falsely flag secondary prohibited terms while still flagging positive adoption (`"removed Mixpanel and enabled Segment"`) and cancelled remediation (`"will not remove Mixpanel or Segment"`).
 - Aligned `src/frontend/issuePanel.tsx` empty-state onboarding copy with 1-click starter policies.
 
+## 13. Priority 2 Polish, Priority 4 Confluence Content Byline & Adversarial Hardening
 
+### Priority 2 Polish — Starter-Pack Provenance & Atomic Clean Archive
+- Tagged all 3 starter guardrails with `sourceTag: 'STARTER_PACK'` and surfaced a **`Starter pack`** lozenge in the **Policies** table so administrators can immediately distinguish starter policies from Confluence-linked or manually authored guardrails.
+- Added admin-only **Archive starter policies** (`archiveStarterPolicies` / `supersedeDecisionsBatch` in `src/storage/decisionStore.ts` and `src/resolvers/projectPageResolver.ts`) in the **Policies** tab toolbar to atomically supersede all active `STARTER_PACK` policies with `DECISION_SUPERSEDED` audit events while leaving Confluence-linked and manual policies untouched—enabling a seamless transition from 30-second starter testing to live Confluence RFC imports.
+
+### Priority 4 — Native Confluence Content Byline (`confluence:contentBylineItem`, 0 New Scopes)
+- Declared `confluence:contentBylineItem` (`decision-trace-byline`) in `manifest.yml` backed by native UI Kit resource `byline-ui-resource` (`src/frontend/confluenceByline.tsx`), resolver `byline-resolver`, and dynamic properties `byline-dyn-props` (`src/resolvers/confluenceBylineResolver.ts`, `src/services/confluenceBylineService.ts`) using **0 new scopes** (still **9 minimal scopes**, **0 `permissions.external`**, **100% Runs on Atlassian**).
+- **O(1) Untracked Fast Path & Zero Existence Oracle:** `byline-dyn-props` performs a single indexed KVS point read (`findIndexedDecisionByConfluencePageId`). Untracked pages execute **0 HTTP calls** and return the exact same neutral byline properties as `403`/`404` or `401` responses, eliminating existence oracles.
+- **Cross-Product Governance Inside Confluence:** Tracked RFC pages display **`DecisionTrace · Active vN`** or immediately switch to **`DecisionTrace · Sync vN→vM`** when a Confluence page is published past the active policy revision. Clicking opens a native UI Kit popup showing:
+  - Active guardrails (prohibited patterns & grouped CNF required controls),
+  - Live **Revision impact preview** right inside Confluence when `vLive > vActive` (newly conflicting caller-visible issues, invalidated prior exceptions, and `Too many required control groups` / `No enforceable controls found` warnings before switching to Jira),
+  - Caller-authorized visible Jira drift status evaluated via `api.asUser().requestJira` bounded JQL (zero cross-project `asApp()` KVS leakage; degrades gracefully if Jira access is unavailable),
+  - 2-hop Teamwork Graph accountability (page owners, contributors, and **Related teams** scoped strictly to that exact page), and
+  - An **`RFC structure detected`** onboarding hint linking to Jira on untracked pages with explicit structured RFC labels.
+
+### Independent Adversarial Audit Remediation
+- Completed an independent adversarial security, platform, and UX review across the starter-pack archive flow and Confluence Content Byline: **0 Critical, 0 High, and all 4 Medium + 6 Low findings remediated** and covered by automated tests.
+
+### Verification Summary
+
+| Check | Command | Result |
+| --- | --- | --- |
+| TypeScript Strict Check | `npm run typecheck` | **PASS** (0 errors, zero `any`) |
+| Automated Test Suites | `npm test` | **PASS** (**109 / 109 tests passing across 15 suites**) |
+| Forge Manifest Lint | `npm run lint` (`forge lint`) | **PASS** (`No issues found.` — 0 errors, 0 warnings; live `app.rovo` verified on Node `v24.24.0` LTS + `@forge/cli@16.1.0`) |
+| Live Cloud Deploy (`development`) | `forge deploy -e development --non-interactive` | **DEPLOYED `v3.3.0`** — **Eligible for Runs on Atlassian**; multi-app site install `Up-to-date` across Jira + Confluence; `forge logs -e development --limit 20` clean (0 errors) |
+| Live Cloud Deploy (`production`) | `forge deploy -e production --non-interactive` | **DEPLOYED `v2.1.0`** — **Eligible for Runs on Atlassian** |

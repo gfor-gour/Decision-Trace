@@ -23,8 +23,8 @@
 * **100% Atlassian Forge Platform:** All backend logic, storage, and UI must run on Atlassian Forge. **Zero external servers, zero external databases.**
 * **$0 AI Cost Rule:** **Do NOT use Forge LLM APIs.** They are billed and not covered by hackathon credits. All AI reasoning must run through `rovo:agent`, `rovo:mcp`, and deterministic TypeScript logic.
 * **CLI & SDK Versions:**
-  * Require `@forge/cli` `>= 13.3.0` (needed for `rovo:mcp` support).
-  * Use latest `@forge/api`, `@forge/resolver`, `@forge/react`, and `@forge/bridge`.
+  * Require `@forge/cli` `>= 16.1.0` on **Node.js `>= 22.23.4`** (verified on Node `v24.24.0` LTS; minimum `>= 13.3.0` for `rovo:mcp`) for live `app.rovo` metadata validation ahead of Atlassian's January 5, 2027 enforcement date (`forge lint` passes with `No issues found.`) and native `confluence:contentBylineItem` multi-product compatibility.
+  * Use latest `@forge/api`, `@forge/kvs`, `@forge/resolver`, `@forge/react`, and `@forge/bridge`.
 * **Rovo MCP (`rovo:mcp`) Rules:**
   * An app can declare at most **one** `rovo:mcp` module.
   * Each referenced `action` key must be unique and under 64 characters (max 50 actions).

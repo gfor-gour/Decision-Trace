@@ -18,7 +18,7 @@ DecisionTrace helps regulated FinTech and HealthTech engineering teams catch arc
 
 ## 2. Quickstart: Reproduce the FinTech Drift & Remediation Flow
 
-> **30-Second Fast-Start Option (No CLI or Confluence Setup Required):** On a brand-new site with `0` active policies, Jira administrators can click **Load starter policies** inside the **Set up the first policy** banner on **DecisionTrace Registry**. This atomically loads 3 specialized-industry starter policies (**Data Privacy PII**, **HealthTech HIPAA PHI**, and **FinTech PCI-DSS** with grouped `tokenization AND (vault OR hsm) AND idempotency` controls) using zero extra scopes so you can test **Pre-PR check**, Jira issue drift, and **DecisionTrace Guardian** in Rovo Chat immediately. To test **Confluence RFC import**, **2-hop Teamwork Graph accountability**, and **Step 6 (Policy Revision Impact Preview)**, continue with Step A below.
+> **30-Second Fast-Start Option (No CLI or Confluence Setup Required):** On a brand-new site with `0` active policies, Jira administrators can click **Load starter policies** inside the **Set up the first policy** banner on **DecisionTrace Registry**. This atomically loads 3 specialized-industry starter policies (**Data Privacy PII**, **HealthTech HIPAA PHI**, and **FinTech PCI-DSS** with grouped `tokenization AND (vault OR hsm) AND idempotency` controls) using zero extra scopes so you can test **Pre-PR check**, Jira issue drift, and **DecisionTrace Guardian** in Rovo Chat immediately. Each starter policy displays a **`Starter pack`** lozenge in the **Policies** table. When you are ready to transition cleanly to live Confluence RFC imports, click **Archive starter policies** in the **Policies** tab toolbar to atomically supersede all starter policies (recording `DECISION_SUPERSEDED` audit events) while leaving Confluence-linked and manual policies untouched, then continue with Step A below.
 
 ### Step A — Publish RFC-001 in Confluence
 
@@ -33,13 +33,17 @@ Forbidden Terms: external event collector, mixpanel
 Required Guardrails: aes-256, kms, encrypted at rest
 ```
 
-*(Tip: DecisionTrace's negation-safe RFC parser also supports grouped `AND`/`OR` controls in structured fields—for example `kms, eu-central-1 OR eu-west-1`—and prevents prohibited terms from leaking into required guardrails. Including both `external event collector` and `mixpanel` ensures the policy matches both the Jira draft below and the **Try a conflicting draft** button in **Pre-PR check**.)*
+*(Tip: DecisionTrace's negation-safe RFC parser also supports grouped `AND`/`OR` controls in structured fields—for example `kms, eu-central-1 OR eu-west-1`—and prevents prohibited terms from leaking into required guardrails. Including both `external event collector` and `mixpanel` ensures the policy matches both the Jira draft below and the **Try a conflicting draft** button in **Pre-PR check**. Before importing, clicking **DecisionTrace** in the Confluence page byline displays an **`RFC structure detected`** onboarding hint with a direct link to Jira.)*
 
-### Step B — Preview & Activate the Policy in Jira
+### Step B — Preview & Activate the Policy in Jira (and Verify the Confluence Byline)
 
 1. Open **DecisionTrace Registry** in your Jira project and select the **Confluence import** tab.
 2. Locate **`RFC-001 Customer data in onboarding analytics`** and click **Preview policy**.
 3. Verify the parsed scope keywords, prohibited patterns, required controls, Confluence source version, **Policy owner**, and the **Policy-change impact preview** card showing how recent project issues will be affected, then click **Activate policy**.
+4. **Verify Native Confluence Content Byline (Cross-Product Governance):** Reload **`RFC-001 Customer data in onboarding analytics`** in Confluence. The page byline now displays **`DecisionTrace · Active v1`** (using zero extra scopes). Click it to open the native UI Kit popup displaying:
+   - Active guardrails (prohibited patterns and required controls),
+   - Live caller-visible Jira drift status (evaluated via caller-authorized Jira JQL—recheck this popup right after Step C to see conflicting Jira tickets directly inside Confluence), and
+   - 2-hop Teamwork Graph accountability (page owners, contributors, and **Related teams** scoped strictly to `RFC-001`).
 
 > **Optional multi-RFC FinTech + HealthTech showcase:** If you are running from source with `.env.local` configured (`ATLASSIAN_SITE_URL`, `ATLASSIAN_EMAIL`, `ATLASSIAN_API_TOKEN`, `TEST_JIRA_PROJECT_KEY`, `TEST_CONFLUENCE_SPACE_KEY`), run `npm run seed` to create **three** Confluence RFCs (**RFC-001 PII & Analytics**, **RFC-002 HIPAA Patient PHI & BAA**, **RFC-003 PCI-DSS Stripe Vault Tokenization**) and three matching Jira issues (2 conflicting, 1 aligned).
 
@@ -109,23 +113,25 @@ List all HIGH severity FINTECH and HEALTHTECH policies, then check this proposed
 
 ## Step 6 (Recommended Differentiator): Policy Revision Impact Preview
 
-Verify DecisionTrace's signature governance workflow—**"What breaks when a compliance policy changes?"**—in 60 seconds:
+Verify DecisionTrace's signature governance workflow—**"What breaks when a compliance policy changes?"**—across both Confluence and Jira in 60 seconds:
 
 1. **Tighten RFC-001 in Confluence (v1 → v2):** Open **`RFC-001 Customer data in onboarding analytics`** in Confluence and update the **Required Guardrails** line to add a grouped regional residency control:
    ```text
    Required Guardrails: aes-256, kms, encrypted at rest, eu-central-1 OR eu-west-1
    ```
    Publish the page so Confluence increments the page version (e.g., `v1 → v2`).
-2. **Preview Impact Before Activation:** Return to **DecisionTrace Registry** → **Confluence import**, locate `RFC-001`, and click **Review source version**.
-3. **Inspect the Policy-Change Impact Preview Card:** Before anything is mutated, the modal displays:
+2. **See Live Revision Impact Right Inside Confluence (Content Byline):** Immediately after publishing `v2`, notice the Confluence page byline automatically updates to **`DecisionTrace · Sync v1→v2`**. Click it to open the native UI Kit popup and inspect the live **Revision impact preview** *before switching to Jira*—showing newly conflicting caller-visible Jira issues, invalidated prior exceptions, and any `Too many required control groups` or `No enforceable controls found` guardrail warnings right alongside the page's 2-hop Teamwork Graph accountability.
+3. **Preview Impact Before Activation in Jira:** Switch to **DecisionTrace Registry** → **Confluence import**, locate `RFC-001`, and click **Review source version**.
+4. **Inspect the Policy-Change Impact Preview Card:** Before anything is mutated, the modal displays:
    - Parsed grouped controls formatted clearly (`aes-256 AND kms AND encrypted at rest AND (eu-central-1 OR eu-west-1)`).
    - Bounded impact counters across recent issues in the current project: **Evaluated issues**, **Newly need review**, **Prior exceptions invalidated**, and **Stay aligned** (plus **Still need review** / **Now aligned** when applicable).
    - Previously compliant tickets now flagged **Newly needs review** (missing `eu-central-1 OR eu-west-1`), and—if any ticket held an `APPROVED` or `PENDING` exception on v1—an explicit **Prior exceptions will be invalidated** warning plus an **Exception invalidated** badge on that ticket.
-4. **Activate Revision & Verify Stale / Superseded States:** Click **Activate new revision**.
+5. **Activate Revision & Verify Stale / Superseded / Confluence Active v2 States:** Click **Activate new revision**.
    - At the top of **DecisionTrace Registry**, an explicit **`N issue check(s) are stale`** warning banner appears with a one-click **Recheck stale issues** action.
    - In **Issue checks**, affected prior scans show the **`Stale · policy updated`** badge and stale reason until rechecked.
    - In **Exceptions and audit** (and on the Jira issue panel), any prior `APPROVED`/`PENDING` exception from v1 displays a **`Superseded by policy update`** badge so reviewers immediately see why fresh approval is required.
    - Click **Recheck stale issues** to refresh the visible project issues against v2 in your current session (without overwriting background trigger snapshots).
+   - Reload **`RFC-001`** in Confluence to confirm the Content Byline immediately returns to **`DecisionTrace · Active v2`**.
 
 ---
 
@@ -162,10 +168,10 @@ Report the advisory verdict, exact evidence, missing controls, and Teamwork Grap
 
 ## 8. Four-Minute Demo Recording Outline
 
-- **0:00–0:40 — Policy Registration:** Show `RFC-001` in Confluence; open **DecisionTrace Registry** → **Confluence import** → **Preview policy** → **Activate policy**.
-- **0:40–1:40 — Live Drift Detection & 2-Hop Teamwork Graph:** Save the conflicting Jira issue; show the trigger snapshot in **Issue checks**, open the **DecisionTrace** panel to highlight exact evidence, missing `kms`, and Teamwork Graph owners/contributors/**Related teams**.
-- **1:40–2:30 — Governed Exception Lifecycle & Remediation:** Click **Request exception**, show Separation of Duties + **Withdraw request** (or second-user **Approve**), then fix the issue description and click **Recheck issue** → **No drift found**.
-- **2:30–3:20 — Policy Revision Impact Preview & Stale/Superseded Visibility:** Tighten `RFC-001` in Confluence (`v1 → v2` with grouped `eu-central-1 OR eu-west-1`), open **Review source version** to showcase the **Policy-change impact preview** card (newly conflicting issues + invalidated prior exceptions), activate v2, and highlight **`Stale · policy updated`** + **`Superseded by policy update`** + one-click **Recheck stale issues**.
+- **0:00–0:45 — Policy Registration & Confluence Byline:** Show `RFC-001` in Confluence (highlighting the untracked **`RFC structure detected`** hint, or demonstrate 1-click **Load starter policies** → **`Starter pack`** lozenge → **Archive starter policies** if starting from a blank site); open **DecisionTrace Registry** → **Confluence import** → **Preview policy** → **Activate policy**, then reload `RFC-001` in Confluence to show **`DecisionTrace · Active v1`**.
+- **0:45–1:40 — Live Drift Detection & 2-Hop Teamwork Graph:** Save the conflicting Jira issue; show the trigger snapshot in **Issue checks**, open the **DecisionTrace** panel to highlight exact evidence, missing `kms`, and Teamwork Graph owners/contributors/**Related teams** (visible in both Jira and the Confluence byline popup).
+- **1:40–2:25 — Governed Exception Lifecycle & Remediation:** Click **Request exception**, show Separation of Duties + **Withdraw request** (or second-user **Approve**), then fix the issue description and click **Recheck issue** → **No drift found**.
+- **2:25–3:20 — Policy Revision Impact Preview (Confluence Byline → Jira) & Stale/Superseded Visibility:** Tighten `RFC-001` in Confluence (`v1 → v2` with grouped `eu-central-1 OR eu-west-1`), click **`DecisionTrace · Sync v1→v2`** right inside Confluence to showcase the live **Revision impact preview**, then switch to Jira **Review source version** → activate v2 → highlight **`Stale · policy updated`** + **`Superseded by policy update`** + one-click **Recheck stale issues**, and show the Confluence byline updated to **`DecisionTrace · Active v2`**.
 - **3:20–4:00 — Rovo Chat & Zero-Trust MCP Draft-Text Advisory Check:** Run **Try a conflicting draft** and **Try a compliant draft** in **Pre-PR check**, ask **DecisionTrace Guardian** in Rovo Chat, and run `check-decision-conflicts` from Claude Code / Cursor.
 
 Use synthetic data only and keep the public YouTube recording under five minutes ([Codegeist rules](https://codegeist2026.devpost.com/rules)).
@@ -175,8 +181,10 @@ Use synthetic data only and keep the public YouTube recording under five minutes
 ## Pre-Submission Verification Checklist
 
 - [ ] A fresh organization administrator installs the production link on `<YOUR_SITE>.atlassian.net` and connects Confluence following only this guide.
+- [ ] On a fresh site (`0` policies), **Load starter policies** loads all 3 starter guardrails with **`Starter pack`** lozenges, and **Archive starter policies** atomically supersedes only starter policies (`DECISION_SUPERSEDED` audit events) without affecting Confluence-linked or manual policies.
 - [ ] A non-admin can view and check visible issues; policy activation and reviewing another user's exception require configured roles.
 - [ ] HTTP `401` / Confluence unavailability fails closed (**Check unavailable**), while per-page `403`/`404` restrictions surface **Partial policy coverage** and return a non-green advisory (`shouldBlockPr: true`).
+- [ ] Native Confluence Content Byline shows **`RFC structure detected`** on untracked structured RFC pages, **`DecisionTrace · Active v1`** after import (with live caller-visible Jira drift status and 2-hop Teamwork Graph accountability), **`DecisionTrace · Sync v1→v2`** with an inline **Revision impact preview** immediately after publishing `v2`, and **`DecisionTrace · Active v2`** after activation.
 - [ ] Updating a Confluence RFC surfaces a **Policy-change impact preview** (newly impacted issues + invalidated exceptions) before activation, marks prior scans **Stale · policy updated**, and tags outdated exceptions **Superseded by policy update**.
 - [ ] Teamwork Graph 2-hop accountability displays exact page owners, contributors, and **Related teams** scoped strictly to each cited policy page.
 - [ ] Rovo Chat (`DecisionTrace Guardian`), the in-Jira **Pre-PR check**, and an external MCP client (Claude Code / Cursor) return matching draft-text advisory verdicts on conflicting vs. revised drafts.

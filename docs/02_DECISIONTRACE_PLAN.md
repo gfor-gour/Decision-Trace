@@ -1,22 +1,35 @@
-# DecisionTrace technical plan
+# DecisionTrace Technical Plan
 
-DecisionTrace checks Jira work and proposed changes against active Confluence decisions. The primary audience is a FinTech engineering team tracking customer-data controls. The same workflow can cover other regulated teams through their own policy registry.
+DecisionTrace checks Jira work and proposed draft changes against active Confluence RFC decisions for regulated FinTech, HealthTech, and SaaS engineering teams—previewing what breaks across Jira issues and prior exceptions before a policy revision is activated, and surfacing live governance directly inside both Jira and Confluence.
 
-## Runtime and storage
+## Runtime, Toolchain & Platform Constraints
 
-- Jira is the required Forge product. Confluence connects as the source of published policies on the same Atlassian site.
-- The rule engine evaluates scope, prohibited patterns, explicitly bypassed controls, and each mandatory term. It returns the findings and any text evidence. Checks run in Forge without a Forge LLM dependency.
-- The Jira event trigger evaluates with app identity, writes a revision-bound snapshot, and retries transient failures. User-facing checks use caller access and leave the shared snapshot alone. The project dashboard only presents recent issues visible to the caller and suppresses stale snapshots.
-- For interactive findings, Teamwork Graph queries owners of the exact accessible Confluence pages involved. This evidence helps a user identify the source owner. The registered reviewer and Jira administrators have review authority, subject to source and issue access.
-- The Jira UI and Rovo agent use the same policy and exception workflows. The external MCP endpoint exposes read-only checks and policy listing.
+- **100% Runs on Atlassian Forge (`nodejs22.x`):** Built and verified on **Node.js `>= 22.23.4`** (verified on Node `v24.24.0` LTS) and **`@forge/cli@16.1.0`**.
+- **Manifest & Scopes:** Declares Jira as the required primary product and Confluence as the optional companion product on the same Atlassian site, live `app.rovo` metadata (`tag: dectrace`, description, keywords) ahead of Atlassian's January 5, 2027 enforcement date, **9 minimal scopes** (unchanged across Starter Policies and the Confluence Content Byline), and **zero `permissions.external`**. `forge lint` passes with `No issues found.` (0 errors, 0 warnings).
+- **Zero Forge LLM Dependency:** All RFC parsing, grouped CNF `AND`/`OR` evaluation, 3-tier conflict detection (`FORBIDDEN_PATTERN`, `NEGATED_GUARDRAIL`, `MISSING_REQUIRED_GUARDRAIL`), and impact previews run deterministically in strict TypeScript (`zero any`).
 
-A policy record keeps its published Confluence page version and reviewer. Refresh creates a new policy and links it to the superseded record. The active index and governance writes are conditional. An exception references a policy revision, a fingerprint of evaluated Jira text, and its expiry. The audit event commits with the corresponding state. Jira comments contain review references for users with different policy permissions.
+## Core Architecture & Storage
 
-## Verification gates
+- **Jira Surfaces & Background Trigger:**
+  - Native UI Kit Jira issue panel (`decision-trace-panel`) and 5-tab **DecisionTrace Registry** project page (`decision-registry-page`: **Policies**, **Confluence import**, **Issue checks**, **Exceptions and audit**, **Pre-PR check**).
+  - The Jira event trigger (`avi:jira:created:issue`, `avi:jira:updated:issue`) evaluates with app identity, writes a compact revision-bound snapshot (`totalFindingCount` / `findingsTruncated`), and retries transient failures. User-facing checks run with caller access, never mutate shared snapshots, and surface explicit freshness states (`CURRENT`, `STALE_POLICY`, `STALE_ISSUE`) with one-click session-scoped **Recheck stale issues**.
+- **Bounded Policy-Change Impact Preview (`policyImpactService.ts`):** Before activating a new Confluence RFC or refreshing an existing policy revision (`v1 → v2`), DecisionTrace evaluates bounded recent project issues against the canonicalized draft policy to show newly conflicting tickets and revision-bound `APPROVED` / `PENDING` exceptions that will be invalidated.
+- **1-Click Starter Policies & Clean Archive (`starterPolicies.ts`, `decisionStore.ts`):** On a fresh site (`0` policies), Jira administrators can click **Load starter policies** (`loadStarterPolicies` / `createDecisionsBatch`) to atomically seed 3 specialized-industry guardrails (Data Privacy PII, HealthTech HIPAA PHI, FinTech PCI-DSS with grouped CNF `tokenization AND (vault OR hsm) AND idempotency`) tagged `sourceTag: 'STARTER_PACK'` (**`Starter pack`** lozenge). Administrators can later click **Archive starter policies** (`archiveStarterPolicies` / `supersedeDecisionsBatch`) in the **Policies** tab toolbar to atomically supersede starter policies with `DECISION_SUPERSEDED` audit events while leaving Confluence-linked and manual policies untouched.
+- **Native Confluence Content Byline (`confluence:contentBylineItem` — `decision-trace-byline`):**
+  - Uses resource `byline-ui-resource` (`src/frontend/confluenceByline.tsx`), resolver `byline-resolver`, and dynamic properties `byline-dyn-props` (`src/resolvers/confluenceBylineResolver.ts`, `src/services/confluenceBylineService.ts`) with **0 new scopes**.
+  - **O(1) Untracked Fast Path & Zero Existence Oracle:** `dynamicProperties` performs a single indexed KVS point read (`findIndexedDecisionByConfluencePageId`); untracked pages make 0 HTTP calls and return identical neutral properties as `403`/`404` or `401` responses.
+  - Displays **`DecisionTrace · Active vN`** or **`DecisionTrace · Sync vN→vM`** directly on tracked RFC pages; clicking opens a native UI Kit popup showing active guardrails, a live **Revision impact preview** right inside Confluence when `vLive > vActive` (including `Too many required control groups` / `No enforceable controls found` warnings), caller-authorized visible Jira drift status via `api.asUser().requestJira` bounded JQL (zero cross-project `asApp()` KVS leakage; graceful degradation if Jira access is unavailable), 2-hop Teamwork Graph accountability strictly scoped to that page, and an **`RFC structure detected`** onboarding hint on untracked structured RFC pages.
+- **2-Hop Teamwork Graph & Governance Authorization:**
+  - Interactive checks resolve live accountability as the signed-in user via `api.asUser().requestTeamworkGraph(...)`: **Hop 1** (`confluencePageOwners` + `confluencePageContributors`) → **Hop 2** (`atlassianUserInTeams`) for **Related teams**, strictly scoped per Confluence page and never persisted into shared app storage.
+  - HTTP `401` / Confluence unavailability fails closed (**Check unavailable**); per-page `403`/`404` restrictions exclude unreadable policies, surface **Partial policy coverage**, and return a non-green advisory (`shouldBlockPr: true`).
+- **Atomic KVS & Exception Lifecycle:** Conditional `kvs.transact()` writes over `governance-state` persist active policy indexes, version-pinned refresh chains (`SUPERSEDED` links), 14-day content- and revision-pinned exceptions with Separation of Duties and requester-only withdrawal (`WITHDRAWN`), and dual-indexed reverse-chronological audit trails.
+- **Rovo Agent & Zero-Trust Read-Only MCP:** The Jira UI and **DecisionTrace Guardian** Rovo Agent (`decision-trace-agent`) share the same policy and exception workflows. External AI coding clients connect via `rovo:mcp` (`decision-trace-mcp`) with strictly read-only draft-text advisory tools (`check-decision-conflicts`, `list-active-decisions`).
 
-1. **Local.** Typecheck, test the parser and decision engine, validate the Forge manifest, and bundle both Jira entries and all backend handlers.
-2. **Development site.** Verify Jira trigger writes, Confluence import and refresh, actual Teamwork Graph ownership, and two-user exception handling. Include a restricted issue and restricted policy as negative access checks.
-3. **Fresh install.** Use the production sharing link on a second site. Verify the Jira install, Confluence connection, Rovo Chat, and an external MCP OAuth session from that environment.
-4. **Submission.** Record the same FinTech scenario described in the [judge guide](JUDGE_SETUP_GUIDE.md). Include the installation link and the public video. Aim to freeze the working submission on December 21, 2026.
+## Verification Gates
 
-See the [hackathon requirements](01_HACKATHON_REQUIREMENTS.md) for the competition constraints and the [build log](BUILD_LOG.md) for completed checks and deployment status.
+1. **Local.** `npm run typecheck` (0 errors, zero `any`), `npm test` (**109 / 109 deterministic tests passing across 15 suites**), `npm run lint` (`forge lint` → `No issues found.`, 0 errors, 0 warnings), and clean Forge bundling of all 9 backend functions and 3 native UI Kit resources (Jira issue panel, Jira project page, Confluence content byline).
+2. **Development site.** Verify Jira trigger writes, 1-click starter policy load/archive, Confluence import & `v1 → v2` revision impact preview, native Confluence Content Byline (`Active vN`, `Sync vN→vM`, live impact preview, `RFC structure detected`), actual 2-hop Teamwork Graph ownership & **Related teams**, and two-user Separation of Duties exception handling. Include a restricted issue and restricted policy as negative access checks.
+3. **Fresh install.** Use the production sharing link on a second site (`<YOUR_SITE>.atlassian.net`). Verify the Jira install, Confluence connection, Confluence Content Byline, Rovo Chat, and an external MCP OAuth session from that environment.
+4. **Submission.** Record the end-to-end FinTech scenario described in the [judge guide](JUDGE_SETUP_GUIDE.md). Include the production installation link and the public YouTube video (< 5 minutes). Target internal freeze: December 21, 2026.
+
+See the [hackathon requirements](01_HACKATHON_REQUIREMENTS.md) for the competition constraints and the [build log](BUILD_LOG.md) for completed checks, audit remediations, and deployment status.
