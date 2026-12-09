@@ -104,6 +104,15 @@ interface SimpleActionResponse {
   message?: string;
 }
 
+interface LoadStarterPoliciesResponse {
+  ok: boolean;
+  error?: string;
+  message?: string;
+  createdCount?: number;
+  skippedCount?: number;
+  alreadyLoaded?: boolean;
+}
+
 interface PolicyPreview {
   title: string;
   constraintSummary: string;
@@ -548,6 +557,51 @@ const ProjectPageApp = (): React.ReactElement => {
     }
   };
 
+  const handleLoadStarterPolicies = async (): Promise<void> => {
+    if (busyKey !== null || loading) return;
+    setBusyKey('starter');
+    setBanner(null);
+    try {
+      const res = await callResolver<LoadStarterPoliciesResponse>('loadStarterPolicies');
+      if (!res.ok) {
+        setBanner({
+          appearance: 'error',
+          title: 'Could not load starter policies',
+          body: res.error || 'Unable to load starter compliance policies. Try again.',
+        });
+        return;
+      }
+      await loadDashboard(spaceFilter);
+      if (res.createdCount && res.createdCount > 0) {
+        const policyLabel =
+          res.createdCount === 1 ? 'starter compliance policy' : 'starter compliance policies';
+        const verb = res.createdCount === 1 ? 'is' : 'are';
+        setBanner({
+          appearance: 'success',
+          title: 'Starter policies loaded',
+          body: `${res.createdCount} ${policyLabel} (FinTech PCI-DSS, HealthTech HIPAA, and Data Privacy PII) ${verb} now active. Click Check recent issues, open any Jira issue, or test Pre-PR check—and import a Confluence RFC anytime to preview Policy-Change Impact.`,
+        });
+      } else {
+        setBanner({
+          appearance: 'information',
+          title: 'Starter policies already active',
+          body: res.message || 'Starter policies are already active in this registry.',
+        });
+      }
+    } catch (error) {
+      setBanner({
+        appearance: 'error',
+        title: 'Could not load starter policies',
+        body:
+          error instanceof Error
+            ? error.message
+            : 'Unable to load starter compliance policies. Try again.',
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   const handleCreateManual = async (): Promise<void> => {
     setBusyKey('create-manual');
     setModalError(null);
@@ -810,6 +864,14 @@ const ProjectPageApp = (): React.ReactElement => {
                       Import from Confluence
                     </SectionMessageAction>,
                     <SectionMessageAction
+                      key="starter"
+                      onClick={() => {
+                        void handleLoadStarterPolicies();
+                      }}
+                    >
+                      {busyKey === 'starter' ? 'Loading starter policies...' : 'Load starter policies'}
+                    </SectionMessageAction>,
+                    <SectionMessageAction
                       key="manual"
                       onClick={() => {
                         resetCreateForm();
@@ -824,7 +886,7 @@ const ProjectPageApp = (): React.ReactElement => {
           >
             <Text>
               {canManagePolicies
-                ? 'Review an approved Confluence policy, activate it, then open a Jira issue to see its first check.'
+                ? 'Import an approved Confluence RFC, load 3 starter compliance policies for instant testing, or create a policy manually.'
                 : 'Ask a Jira administrator to activate a policy before running checks.'}
             </Text>
           </SectionMessage>

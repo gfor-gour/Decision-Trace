@@ -200,3 +200,11 @@ Two independent adversarial audits (Codex `gpt-6.2-sol` + Antigravity Auditor) r
 - Upgraded the local build/deployment toolchain to SHA-256-verified **Node.js `v24.24.0` LTS** and **`@forge/cli@16.1.0`** (updated `package.json` `engines.node` to `>=22.23.4`).
 - Added the required `app.rovo` metadata block (`tag: dectrace`, concise description, 5 domain keywords) directly to `manifest.yml` ahead of Atlassian's January 5, 2027 enforcement deadline.
 - Verified **`forge lint` passes with `No issues found.` (0 errors, 0 warnings)**, `npm run typecheck` passes with 0 errors, and all **80 / 80 tests** pass on Node `v24.24.0`.
+
+## 11. Priority 2 — Admin-Only 1-Click Starter Policies (Zero Additional Scopes)
+
+- Added `src/services/starterPolicies.ts` with 3 specialized-industry starter guardrails (**Data Privacy PII**, **HealthTech HIPAA PHI**, and **FinTech PCI-DSS** showcasing grouped CNF `tokenization AND (vault OR hsm) AND idempotency` controls) aligned with both the demo fixtures and Pre-PR sample drafts.
+- Added atomic, CAS-guarded `createDecisionsBatch` in `src/storage/decisionStore.ts` with normalized active-title deduplication and single-transaction retry so repeated or concurrent clicks never create duplicate active policies.
+- Wired admin-only `loadStarterPolicies` in `src/resolvers/projectPageResolver.ts` (enforcing both `requireProjectVisibility` and `requirePolicyAdministrator`) and surfaced **Load starter policies** directly in the empty-state banner of `src/frontend/projectPage.tsx`.
+- Added unit and concurrency tests in `tests/starterPolicies.test.ts` and updated `README.md` and `docs/JUDGE_SETUP_GUIDE.md`.
+

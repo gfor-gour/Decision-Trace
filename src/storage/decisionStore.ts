@@ -23,6 +23,7 @@ const MAX_EPOCH_MS = 9_999_999_999_999;
 const KVS_PAGE_SIZE = 20;
 const KVS_BATCH_GET_LIMIT = 25;
 const KVS_BATCH_GET_CONCURRENCY = 4;
+const KVS_TRANSACT_LIMIT = 25;
 const MAX_ACTIVE_POLICIES = 500;
 const GOVERNANCE_STATE_ENTITY = 'governance-state';
 const EXCEPTION_VALIDITY_MS = 14 * 24 * 60 * 60 * 1000;
@@ -31,7 +32,7 @@ const MAX_STORED_FINDINGS = 20;
 const MAX_STORED_EXCEPTIONS = 50;
 
 type AuditInput = Omit<AuditEvent, 'id' | 'timestamp'>;
-type PolicyAuditInput = Omit<AuditInput, 'eventType' | 'decisionId' | 'decisionTitle'>;
+export type PolicyAuditInput = Omit<AuditInput, 'eventType' | 'decisionId' | 'decisionTitle'>;
 
 interface GovernanceState {
   token: string;
@@ -216,17 +217,27 @@ function sameStateCondition(previous: GovernanceState | undefined) {
     .and('state', previous.state ? FilterConditions.equalTo(previous.state) : FilterConditions.notExists());
 }
 
-export async function createDecision(
+function buildDecisionRecord(
   input: CreateDecisionInput,
   audit: PolicyAuditInput,
+  now: string,
   previous?: DecisionRecord,
-): Promise<DecisionRecord> {
-  const now = new Date().toISOString();
+  options: { requireTitleAndSummary?: boolean; rejectInvalidUrl?: boolean } = {},
+): DecisionRecord {
   const id = generateId('dec');
   const requiredControlGroups = normalizeControlGroups(input.requiredControlGroups);
   const requiredTerms = requiredControlGroups
     ? normalizeTermList(requiredControlGroups.flat(), 12 * 8)
     : normalizeTermList(input.requiredTerms);
+  const confluenceUrl = validateSafeConfluenceUrl(input.confluenceUrl);
+  if (
+    options.rejectInvalidUrl &&
+    typeof input.confluenceUrl === 'string' &&
+    input.confluenceUrl.trim().length > 0 &&
+    !confluenceUrl
+  ) {
+    throw new Error('A policy source link must be a valid HTTPS or Confluence URL.');
+  }
   const record: DecisionRecord = {
     id,
     title: sanitizeBoundedText(input.title, 200),
@@ -250,13 +261,16 @@ export async function createDecision(
     confluencePageTitle: input.confluencePageTitle
       ? sanitizeBoundedText(input.confluencePageTitle, 200)
       : undefined,
-    confluenceUrl: validateSafeConfluenceUrl(input.confluenceUrl),
+    confluenceUrl,
     registeredByAccountId: sanitizeBoundedText(input.registeredByAccountId, 128) || audit.actorAccountId,
     confluencePageVersion: input.confluencePageVersion,
     replacesDecisionId: previous?.id,
     createdAt: now,
     updatedAt: now,
   };
+  if (options.requireTitleAndSummary && (!record.title || !record.constraintSummary)) {
+    throw new Error('An active policy must have both a title and a constraint summary.');
+  }
   if (
     record.forbiddenTerms.length === 0 &&
     record.requiredTerms.length === 0 &&
@@ -268,6 +282,17 @@ export async function createDecision(
     !Number.isSafeInteger(record.confluencePageVersion) || record.confluencePageVersion < 1)) {
     throw new Error('A linked policy must have a valid source version.');
   }
+  return record;
+}
+
+export async function createDecision(
+  input: CreateDecisionInput,
+  audit: PolicyAuditInput,
+  previous?: DecisionRecord,
+): Promise<DecisionRecord> {
+  const now = new Date().toISOString();
+  const record = buildDecisionRecord(input, audit, now, previous);
+  const { id } = record;
 
   const registry = await readActiveRegistry();
   if (previous && !registry.ids.includes(previous.id)) throw new Error('The refreshed policy is no longer active.');
@@ -313,6 +338,106 @@ export async function createDecision(
   });
   await transaction.execute();
   return record;
+}
+
+export async function createDecisionsBatch(
+  inputs: CreateDecisionInput[],
+  audit: PolicyAuditInput,
+): Promise<{ created: DecisionRecord[]; skippedCount: number }> {
+  if (inputs.length === 0) {
+    return { created: [], skippedCount: 0 };
+  }
+
+  const now = new Date().toISOString();
+  const validatedCandidates: Array<{ normalizedTitle: string; record: DecisionRecord }> = [];
+  const seenInputTitles = new Set<string>();
+
+  for (const input of inputs) {
+    const record = buildDecisionRecord(input, audit, now, undefined, {
+      requireTitleAndSummary: true,
+      rejectInvalidUrl: true,
+    });
+    if (record.confluencePageId) {
+      throw new Error('Batch policy creation does not support Confluence-linked policies.');
+    }
+    const normalizedTitle = record.title.trim().toLowerCase();
+    if (seenInputTitles.has(normalizedTitle)) {
+      continue;
+    }
+    seenInputTitles.add(normalizedTitle);
+    validatedCandidates.push({ normalizedTitle, record });
+  }
+
+  const states = kvs.entity<GovernanceState>(GOVERNANCE_STATE_ENTITY);
+  const auditOpsPerRecord = audit.issueKey && isValidIssueKey(audit.issueKey) ? 2 : 1;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const registry = await readActiveRegistry();
+    const activeRecords = registry.activeRecords ?? await loadDecisions(registry.ids);
+    const existingTitles = new Set(
+      activeRecords
+        .filter((decision) => decision.status === 'ACTIVE')
+        .map((decision) => decision.title.trim().toLowerCase())
+    );
+
+    const toCreate = validatedCandidates
+      .filter(({ normalizedTitle }) => !existingTitles.has(normalizedTitle))
+      .map(({ record }) => record);
+    const skippedCount = inputs.length - toCreate.length;
+
+    if (toCreate.length === 0) {
+      return { created: [], skippedCount: inputs.length };
+    }
+
+    if (registry.ids.length + toCreate.length > MAX_ACTIVE_POLICIES) {
+      throw new Error('Too many active policies in this installation.');
+    }
+
+    const totalOps = toCreate.length * (1 + auditOpsPerRecord) + 1;
+    if (totalOps > KVS_TRANSACT_LIMIT) {
+      throw new Error(`Batch policy creation exceeds the ${KVS_TRANSACT_LIMIT}-operation transaction limit.`);
+    }
+
+    const transaction = kvs.transact();
+    for (const record of toCreate) {
+      transaction.set(`${DECISION_PREFIX}${record.id}`, record);
+    }
+
+    const lastId = toCreate[toCreate.length - 1]!.id;
+    updateRegistryVersion(
+      transaction,
+      `${now}/${lastId}`,
+      registry.state,
+      [...registry.ids, ...toCreate.map((record) => record.id)],
+    );
+
+    for (const record of toCreate) {
+      addAuditToTransaction(transaction, {
+        ...audit,
+        eventType: 'DECISION_REGISTERED',
+        decisionId: record.id,
+        decisionTitle: record.title,
+      });
+    }
+
+    try {
+      await transaction.execute();
+      return { created: toCreate, skippedCount };
+    } catch (error) {
+      if (attempt === 0) {
+        const currentRegistry = await states.get(REGISTRY_STATE_KEY);
+        if (
+          currentRegistry?.token !== registry.state?.token ||
+          currentRegistry?.state !== registry.state?.state
+        ) {
+          continue;
+        }
+      }
+      throw error;
+    }
+  }
+
+  throw new Error('The policy registry changed concurrently during batch creation.');
 }
 
 export async function getDecision(id: string): Promise<DecisionRecord | undefined> {

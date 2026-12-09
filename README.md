@@ -118,6 +118,7 @@ npm test
 npm run lint
 ```
 
+- **1-Click Starter Policies (Zero Extra Scopes):** On a fresh installation with `0` active policies, Jira administrators can click **Load starter policies** directly in the **DecisionTrace Registry** banner to atomically load 3 specialized-industry starter guardrails (Data Privacy PII, HealthTech HIPAA PHI, and FinTech PCI-DSS with grouped CNF `tokenization AND (vault OR hsm) AND idempotency`) without running any local CLI seed script.
 - **Rovo Metadata (`app.rovo`):** Configured live in [manifest.yml](manifest.yml) (`tag: dectrace`, description, keywords) ahead of Atlassian's January 5, 2027 enforcement date — `forge lint` passes with **0 errors and 0 warnings**.
 - **Site placeholders:** Keep personal site credentials exclusively in gitignored `.env.local` (`https://<YOUR_SITE>.atlassian.net`); never commit tokens, emails, or account IDs.
 - **Deployment:** Jira is the required primary app and Confluence is the optional companion app on the same site. See [docs/JUDGE_SETUP_GUIDE.md](docs/JUDGE_SETUP_GUIDE.md) for installation, the Policy Revision Impact Preview walkthrough, demo scripts, Rovo prompts, and MCP configuration, and [docs/BUILD_LOG.md](docs/BUILD_LOG.md) for the full engineering and audit log.

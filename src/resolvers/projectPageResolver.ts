@@ -23,6 +23,7 @@ import { fetchJiraIssue, fetchRecentProjectIssues, JiraReadUnavailable } from '.
 import { buildConfluencePolicyImpact } from '../services/policyImpactService';
 import { fetchPolicyPreview, registerPolicy } from '../services/policyWorkflow';
 import { scanProjectIssuesBatch } from '../services/scanOrchestrator';
+import { loadStarterPolicies } from '../services/starterPolicies';
 import {
   emptyTeamworkGraphContext,
   enrichPolicyFindings,
@@ -347,6 +348,30 @@ resolver.define('createDecisionManual', async (req) => {
   } catch (error) {
     console.error('[projectPageResolver] createDecisionManual failed', error);
     return { ok: false, error: governanceErrorMessage(error, 'Failed to create the policy.') };
+  }
+});
+
+resolver.define('loadStarterPolicies', async (req) => {
+  try {
+    await requireProjectVisibility(getProjectKey(req.context as ResolverContext));
+    const result = await loadStarterPolicies();
+    const policyWord = result.createdCount === 1 ? 'policy' : 'policies';
+    const message = result.alreadyLoaded
+      ? 'All starter policies are already active in your registry.'
+      : result.skippedCount > 0
+        ? `Loaded ${result.createdCount} starter ${policyWord} (${result.skippedCount} already active).`
+        : `Loaded ${result.createdCount} starter ${policyWord} into your registry.`;
+    return {
+      ok: true,
+      createdCount: result.createdCount,
+      skippedCount: result.skippedCount,
+      alreadyLoaded: result.alreadyLoaded,
+      decisions: result.created,
+      message,
+    };
+  } catch (error) {
+    console.error('[projectPageResolver] loadStarterPolicies failed', error);
+    return { ok: false, error: governanceErrorMessage(error, 'Failed to load starter policies.') };
   }
 });
 

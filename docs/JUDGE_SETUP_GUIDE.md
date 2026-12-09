@@ -18,6 +18,8 @@ DecisionTrace helps regulated FinTech and HealthTech engineering teams catch arc
 
 ## 2. Quickstart: Reproduce the FinTech Drift & Remediation Flow
 
+> **30-Second Fast-Start Option (No CLI or Confluence Setup Required):** On a brand-new site with `0` active policies, Jira administrators can click **Load starter policies** inside the **Set up the first policy** banner on **DecisionTrace Registry**. This atomically loads 3 specialized-industry starter policies (**Data Privacy PII**, **HealthTech HIPAA PHI**, and **FinTech PCI-DSS** with grouped `tokenization AND (vault OR hsm) AND idempotency` controls) using zero extra scopes so you can test **Pre-PR check**, Jira issue drift, and **DecisionTrace Guardian** in Rovo Chat immediately. To test **Confluence RFC import**, **2-hop Teamwork Graph accountability**, and **Step 6 (Policy Revision Impact Preview)**, continue with Step A below.
+
 ### Step A — Publish RFC-001 in Confluence
 
 Create and publish a Confluence page titled **`RFC-001 Customer data in onboarding analytics`** (give project participants read access). Paste the following lines as separate paragraphs:
