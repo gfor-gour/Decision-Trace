@@ -205,6 +205,41 @@ export async function fetchRecentProjectIssues(
   }
 }
 
+export async function fetchRecentVisibleIssues(
+  maxResults = 15
+): Promise<ProjectIssueSnapshot[]> {
+  const safeMax = Number.isFinite(maxResults) ? maxResults : 15;
+  const boundedMax = Math.max(1, Math.min(25, Math.floor(safeMax)));
+
+  try {
+    const jql = 'updated >= -180d ORDER BY updated DESC';
+    const res = await api
+      .asUser()
+      .requestJira(
+        route`/rest/api/3/search/jql?jql=${jql}&maxResults=${boundedMax}&fields=${EVALUATION_FIELDS}`,
+        { headers: { Accept: 'application/json' } }
+      );
+    if (!res.ok) {
+      console.error(`[jiraService] Visible issue search failed (${res.status})`);
+      throw new JiraReadUnavailable(res.status);
+    }
+    const data = (await res.json()) as { issues?: RawJiraIssueResponse[] };
+    if (!Array.isArray(data.issues) || data.issues.some((raw) => !raw.id || !raw.key || !raw.fields)) {
+      throw new JiraReadUnavailable();
+    }
+    return data.issues.map((raw) => {
+      const issue = toJiraIssueDetails(raw);
+      return {
+        ...issue,
+        reviewFingerprint: getIssueReviewFingerprint(issue),
+      };
+    });
+  } catch (error) {
+    console.error('[jiraService] Error searching recent visible issues');
+    throw error instanceof JiraReadUnavailable ? error : new JiraReadUnavailable();
+  }
+}
+
 export async function postJiraAuditComment(
   issueKey: string,
   headline: string,

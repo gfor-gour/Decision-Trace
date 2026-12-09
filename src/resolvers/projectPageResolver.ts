@@ -23,7 +23,7 @@ import { fetchJiraIssue, fetchRecentProjectIssues, JiraReadUnavailable } from '.
 import { buildConfluencePolicyImpact } from '../services/policyImpactService';
 import { fetchPolicyPreview, registerPolicy } from '../services/policyWorkflow';
 import { scanProjectIssuesBatch } from '../services/scanOrchestrator';
-import { loadStarterPolicies } from '../services/starterPolicies';
+import { archiveStarterPolicies, loadStarterPolicies } from '../services/starterPolicies';
 import {
   emptyTeamworkGraphContext,
   enrichPolicyFindings,
@@ -372,6 +372,24 @@ resolver.define('loadStarterPolicies', async (req) => {
   } catch (error) {
     console.error('[projectPageResolver] loadStarterPolicies failed', error);
     return { ok: false, error: governanceErrorMessage(error, 'Failed to load starter policies.') };
+  }
+});
+
+resolver.define('archiveStarterPolicies', async (req) => {
+  try {
+    await requireProjectVisibility(getProjectKey(req.context as ResolverContext));
+    const result = await archiveStarterPolicies();
+    return {
+      ok: true,
+      archivedCount: result.archivedCount,
+      alreadyEmpty: result.alreadyEmpty,
+      message: result.alreadyEmpty
+        ? 'No active starter policies were found to archive.'
+        : `Archived ${result.archivedCount} starter ${result.archivedCount === 1 ? 'policy' : 'policies'}.`,
+    };
+  } catch (error) {
+    console.error('[projectPageResolver] archiveStarterPolicies failed', error);
+    return { ok: false, error: governanceErrorMessage(error, 'Failed to archive starter policies.') };
   }
 });
 

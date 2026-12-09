@@ -250,6 +250,7 @@ function buildDecisionRecord(
     domain: input.domain,
     severity: input.severity,
     status: 'ACTIVE',
+    ...(input.sourceTag ? { sourceTag: input.sourceTag } : {}),
     ownerAccountId: sanitizeBoundedText(input.ownerAccountId, 128) || undefined,
     ownerDisplayName: input.ownerDisplayName
       ? sanitizeBoundedText(input.ownerDisplayName, 128)
@@ -490,6 +491,17 @@ export async function listDecisions(includeSuperseded = false): Promise<Decision
   throw new Error('The policy registry changed repeatedly during the check.');
 }
 
+export async function findIndexedDecisionByConfluencePageId(
+  confluencePageId: string
+): Promise<DecisionRecord | undefined> {
+  if (!isValidConfluencePageId(confluencePageId)) return undefined;
+  const state = await kvs
+    .entity<GovernanceState>(GOVERNANCE_STATE_ENTITY)
+    .get(`page:${confluencePageId.trim()}`);
+  if (!state || state.state !== 'ACTIVE') return undefined;
+  return getDecision(state.token);
+}
+
 export async function findDecisionByConfluencePageId(
   confluencePageId: string
 ): Promise<DecisionRecord | undefined> {
@@ -530,6 +542,141 @@ export async function supersedeDecision(existing: DecisionRecord, audit: PolicyA
   });
   await transaction.execute();
   return updated;
+}
+
+export async function supersedeDecisionsBatch(
+  decisions: DecisionRecord[],
+  audit: PolicyAuditInput,
+): Promise<{ superseded: DecisionRecord[]; skippedCount: number }> {
+  for (const decision of decisions) {
+    if (decision.confluencePageId) {
+      throw new Error('Batch supersede does not support Confluence-linked policies.');
+    }
+  }
+
+  if (decisions.length === 0) {
+    return { superseded: [], skippedCount: 0 };
+  }
+
+  const uniqueById = new Map<string, DecisionRecord>();
+  for (const decision of decisions) {
+    if (!uniqueById.has(decision.id)) {
+      uniqueById.set(decision.id, decision);
+    }
+  }
+  const uniqueDecisions = [...uniqueById.values()];
+  if (uniqueDecisions.length === 0) {
+    return { superseded: [], skippedCount: 0 };
+  }
+
+  const states = kvs.entity<GovernanceState>(GOVERNANCE_STATE_ENTITY);
+  const auditOpsPerRecord = audit.issueKey && isValidIssueKey(audit.issueKey) ? 2 : 1;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const registry = await readActiveRegistry();
+    const activeIdSet = new Set(registry.ids);
+    const activeTargets = uniqueDecisions.filter(
+      (decision) => decision.status === 'ACTIVE' && activeIdSet.has(decision.id)
+    );
+
+    if (activeTargets.length === 0) {
+      return { superseded: [], skippedCount: uniqueDecisions.length };
+    }
+
+    const totalOps = activeTargets.length * (2 + auditOpsPerRecord) + 1;
+    if (totalOps > KVS_TRANSACT_LIMIT) {
+      throw new Error(
+        `Batch policy supersede exceeds the ${KVS_TRANSACT_LIMIT}-operation transaction limit.`
+      );
+    }
+
+    const stateEntries = await Promise.all(
+      activeTargets.map(async (decision) => {
+        const stateKey = `policy:${decision.id}`;
+        const current = await states.get(stateKey);
+        return { decision, stateKey, current };
+      })
+    );
+
+    const invalidState = stateEntries.find(
+      ({ decision, current }) =>
+        current !== undefined && (current.token !== decision.id || current.state !== 'ACTIVE')
+    );
+    if (invalidState) {
+      if (attempt === 0) {
+        const currentRegistry = await states.get(REGISTRY_STATE_KEY);
+        if (
+          currentRegistry?.token !== registry.state?.token ||
+          currentRegistry?.state !== registry.state?.state
+        ) {
+          continue;
+        }
+      }
+      throw new Error('The active policy changed before it could be superseded.');
+    }
+
+    const now = new Date().toISOString();
+    const superseded: DecisionRecord[] = [];
+    const supersededIds = new Set<string>();
+    const transaction = kvs.transact();
+
+    for (const { decision, stateKey, current } of stateEntries) {
+      const updated: DecisionRecord = {
+        ...decision,
+        status: 'SUPERSEDED',
+        updatedAt: now,
+      };
+      superseded.push(updated);
+      supersededIds.add(decision.id);
+      transaction
+        .set<GovernanceState>(
+          stateKey,
+          { token: decision.id, state: 'SUPERSEDED' },
+          {
+            entityName: GOVERNANCE_STATE_ENTITY,
+            conditions: sameStateCondition(current),
+          }
+        )
+        .set(`${DECISION_PREFIX}${decision.id}`, updated);
+    }
+
+    updateRegistryVersion(
+      transaction,
+      `${now}/${randomUUID()}`,
+      registry.state,
+      registry.ids.filter((id) => !supersededIds.has(id)),
+    );
+
+    for (const updated of superseded) {
+      addAuditToTransaction(transaction, {
+        ...audit,
+        eventType: 'DECISION_SUPERSEDED',
+        decisionId: updated.id,
+        decisionTitle: updated.title,
+      });
+    }
+
+    try {
+      await transaction.execute();
+      return {
+        superseded,
+        skippedCount: uniqueDecisions.length - superseded.length,
+      };
+    } catch (error) {
+      if (attempt === 0) {
+        const currentRegistry = await states.get(REGISTRY_STATE_KEY);
+        if (
+          currentRegistry?.token !== registry.state?.token ||
+          currentRegistry?.state !== registry.state?.state
+        ) {
+          continue;
+        }
+      }
+      throw error;
+    }
+  }
+
+  throw new Error('The policy registry changed concurrently during batch supersede.');
 }
 
 function compactStringList(items: string[] | undefined, maxItems: number, maxLen: number): string[] {

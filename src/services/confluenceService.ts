@@ -206,6 +206,105 @@ export async function fetchConfluencePageById(
   }
 }
 
+export interface ConfluencePageMetadata {
+  id: string;
+  title: string;
+  versionNumber?: number;
+  webUrl?: string;
+}
+
+export type ConfluencePageLookupResult<T> =
+  | { status: 'OK'; page: T }
+  | { status: 'RESTRICTED' }
+  | { status: 'UNAVAILABLE' };
+
+export async function fetchConfluencePageMetadata(
+  pageId: string
+): Promise<ConfluencePageLookupResult<ConfluencePageMetadata>> {
+  if (!isValidConfluencePageId(pageId)) {
+    return { status: 'RESTRICTED' };
+  }
+  const cleanId = pageId.trim();
+
+  try {
+    const res = await api.asUser().requestConfluence(
+      route`/wiki/api/v2/pages/${cleanId}?include-version=true`,
+      { headers: { Accept: 'application/json' } }
+    );
+    if (!res.ok) {
+      if (res.status === 403 || res.status === 404) {
+        return { status: 'RESTRICTED' };
+      }
+      console.error(`[confluenceService] Failed to fetch page metadata ${cleanId} (${res.status})`);
+      return { status: 'UNAVAILABLE' };
+    }
+    const raw = (await res.json()) as RawConfluencePage;
+    if (!raw?.id) {
+      return { status: 'UNAVAILABLE' };
+    }
+    return {
+      status: 'OK',
+      page: {
+        id: String(raw.id),
+        title: raw.title ?? '',
+        versionNumber: raw.version?.number,
+        webUrl: buildWebUrl(raw),
+      },
+    };
+  } catch {
+    console.error(`[confluenceService] Error fetching page metadata ${cleanId}`);
+    return { status: 'UNAVAILABLE' };
+  }
+}
+
+export async function fetchConfluencePageWithStatus(
+  pageId: string
+): Promise<ConfluencePageLookupResult<ConfluencePageDetail>> {
+  if (!isValidConfluencePageId(pageId)) {
+    return { status: 'RESTRICTED' };
+  }
+  const cleanId = pageId.trim();
+
+  try {
+    const res = await api.asUser().requestConfluence(
+      route`/wiki/api/v2/pages/${cleanId}?body-format=storage&include-version=true`,
+      { headers: { Accept: 'application/json' } }
+    );
+    if (!res.ok) {
+      if (res.status === 403 || res.status === 404) {
+        return { status: 'RESTRICTED' };
+      }
+      console.error(`[confluenceService] Failed to fetch page ${cleanId} (${res.status})`);
+      return { status: 'UNAVAILABLE' };
+    }
+    const raw = (await res.json()) as RawConfluencePage;
+    if (!raw?.id) {
+      return { status: 'UNAVAILABLE' };
+    }
+    const versionAuthorId = raw.version?.authorId;
+    const authorId = raw.authorId ?? versionAuthorId;
+    const ownerAccountId = raw.ownerId ?? authorId;
+    return {
+      status: 'OK',
+      page: {
+        id: String(raw.id),
+        title: raw.title ?? '',
+        spaceId: raw.spaceId,
+        status: raw.status,
+        authorId,
+        ownerAccountId,
+        versionAuthorId,
+        versionNumber: raw.version?.number,
+        storageHtml: raw.body?.storage?.value ?? '',
+        webUrl: buildWebUrl(raw),
+      },
+    };
+  } catch {
+    console.error(`[confluenceService] Error fetching page ${cleanId}`);
+    return { status: 'UNAVAILABLE' };
+  }
+}
+
 export async function listRecentConfluencePages(
   limit = 20,
   spaceKey?: string

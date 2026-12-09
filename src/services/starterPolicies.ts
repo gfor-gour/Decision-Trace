@@ -1,4 +1,4 @@
-import { createDecisionsBatch } from '../storage/decisionStore';
+import { createDecisionsBatch, listDecisions, supersedeDecisionsBatch } from '../storage/decisionStore';
 import type { CreateDecisionInput, DecisionRecord } from '../types';
 import { requirePolicyAdministrator } from './governanceAuthorization';
 
@@ -20,6 +20,11 @@ export interface LoadStarterPoliciesResult {
   createdCount: number;
   skippedCount: number;
   alreadyLoaded: boolean;
+}
+
+export interface ArchiveStarterPoliciesResult {
+  archivedCount: number;
+  alreadyEmpty: boolean;
 }
 
 export const STARTER_POLICY_DEFINITIONS: readonly StarterPolicyDefinition[] = Object.freeze([
@@ -70,10 +75,23 @@ export const STARTER_POLICY_DEFINITIONS: readonly StarterPolicyDefinition[] = Ob
   },
 ]);
 
+const STARTER_POLICY_TITLES: ReadonlySet<string> = new Set(
+  STARTER_POLICY_DEFINITIONS.map((definition) => definition.title.trim().toLowerCase())
+);
+
+export function isStarterPolicy(
+  decision: Pick<DecisionRecord, 'sourceTag' | 'title' | 'confluencePageId'>
+): boolean {
+  if (decision.confluencePageId) return false;
+  if (decision.sourceTag === 'STARTER_PACK') return true;
+  return STARTER_POLICY_TITLES.has(decision.title.trim().toLowerCase());
+}
+
 export async function loadStarterPolicies(): Promise<LoadStarterPoliciesResult> {
   const actor = await requirePolicyAdministrator();
   const inputs: CreateDecisionInput[] = STARTER_POLICY_DEFINITIONS.map((definition) => ({
     ...definition,
+    sourceTag: 'STARTER_PACK',
     keywords: [...definition.keywords],
     forbiddenTerms: definition.forbiddenTerms ? [...definition.forbiddenTerms] : [],
     requiredTerms: definition.requiredTerms ? [...definition.requiredTerms] : [],
@@ -94,5 +112,26 @@ export async function loadStarterPolicies(): Promise<LoadStarterPoliciesResult> 
     createdCount: created.length,
     skippedCount,
     alreadyLoaded: created.length === 0 && skippedCount === STARTER_POLICY_DEFINITIONS.length,
+  };
+}
+
+export async function archiveStarterPolicies(): Promise<ArchiveStarterPoliciesResult> {
+  const actor = await requirePolicyAdministrator();
+  const activeDecisions = await listDecisions(false);
+  const starterPolicies = activeDecisions.filter((decision) => isStarterPolicy(decision));
+
+  if (starterPolicies.length === 0) {
+    return { archivedCount: 0, alreadyEmpty: true };
+  }
+
+  const { superseded } = await supersedeDecisionsBatch(starterPolicies, {
+    actorAccountId: actor.accountId,
+    actorDisplayName: actor.displayName,
+    metadata: { source: 'STARTER_PACK' },
+  });
+
+  return {
+    archivedCount: superseded.length,
+    alreadyEmpty: superseded.length === 0,
   };
 }

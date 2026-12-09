@@ -17,6 +17,20 @@ modules:
       title: DecisionTrace Registry
       layout: native
 
+  confluence:contentBylineItem:
+    - key: decision-trace-byline
+      resource: byline-ui-resource
+      resolver:
+        function: byline-resolver
+      dynamicProperties:
+        function: byline-dyn-props
+      render: native
+      viewportContainer: popup
+      viewportSize: medium
+      title: DecisionTrace
+      tooltip: View DecisionTrace policy status for this Confluence page
+      icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
+
   trigger:
     - key: issue-drift-trigger
       function: issue-drift-trigger-fn
@@ -215,12 +229,18 @@ modules:
       handler: actions/requestDecisionException.handler
     - key: fn-list-decisions
       handler: actions/listActiveDecisions.handler
+    - key: byline-resolver
+      handler: resolvers/confluenceBylineResolver.handler
+    - key: byline-dyn-props
+      handler: resolvers/confluenceBylineResolver.getDynamicProperties
 
 resources:
   - key: issue-panel-resource
     path: src/frontend/issuePanel.tsx
   - key: project-page-resource
     path: src/frontend/projectPage.tsx
+  - key: byline-ui-resource
+    path: src/frontend/confluenceByline.tsx
 
 permissions:
   scopes:

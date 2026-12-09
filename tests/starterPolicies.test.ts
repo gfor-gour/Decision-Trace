@@ -4,7 +4,11 @@ import { describe, it, type TestContext } from 'node:test';
 import api from '@forge/api';
 import { kvs } from '@forge/kvs';
 import { evaluateTextAgainstDecisions } from '../src/services/decisionEngine.ts';
-import { createDecisionsBatch } from '../src/storage/decisionStore.ts';
+import {
+  createDecision,
+  createDecisionsBatch,
+  supersedeDecisionsBatch,
+} from '../src/storage/decisionStore.ts';
 import type { AuditEvent, CreateDecisionInput, DecisionRecord } from '../src/types/index.ts';
 
 const transport = kvs['storageApi'];
@@ -259,9 +263,12 @@ describe('Starter Policies Service & Batch Storage', () => {
     for (const [idx, decision] of first.created.entries()) {
       assert.equal(decision.title, STARTER_POLICY_DEFINITIONS[idx]!.title);
       assert.equal(decision.status, 'ACTIVE');
+      assert.equal(decision.sourceTag, 'STARTER_PACK');
       assert.equal(decision.ownerAccountId, 'acc-admin-1');
       assert.equal(decision.ownerDisplayName, 'Priya Admin');
       assert.equal(decision.registeredByAccountId, 'acc-admin-1');
+      const persisted = store.kv.get(`decision:${decision.id}`) as DecisionRecord | undefined;
+      assert.equal(persisted?.sourceTag, 'STARTER_PACK');
     }
 
     for (const auditWrite of auditWrites) {
@@ -393,10 +400,180 @@ describe('Starter Policies Service & Batch Storage', () => {
     assert.equal(dupResult.skippedCount, 1);
     assert.equal(store.transact.mock.callCount(), 1);
   });
+
+  it('archiveStarterPolicies rejects non-admin callers cleanly without mutating KVS', async (t) => {
+    const { archiveStarterPolicies, loadStarterPolicies } = await loadSrcModule<
+      typeof import('../src/services/starterPolicies.ts')
+    >('../src/services/starterPolicies.ts');
+    const { GovernanceError } = await loadSrcModule<
+      typeof import('../src/services/governanceAuthorization.ts')
+    >('../src/services/governanceAuthorization.ts');
+
+    const store = createInMemoryKvsMock(t);
+    mockJiraUser(t, { accountId: 'acc-admin-1', displayName: 'Priya Admin', isAdmin: true });
+    await loadStarterPolicies();
+    const txAfterLoad = store.transact.mock.callCount();
+
+    mockJiraUser(t, { accountId: 'acc-dev-1', displayName: 'Regular Dev', isAdmin: false });
+    await assert.rejects(
+      archiveStarterPolicies(),
+      (error: unknown) => {
+        assert.ok(error instanceof GovernanceError);
+        assert.match(error.message, /Only Jira administrators can manage policies/i);
+        return true;
+      }
+    );
+    assert.equal(store.transact.mock.callCount(), txAfterLoad);
+  });
+
+  it('archiveStarterPolicies atomically supersedes all 3 starter policies with audit events, preserves manual and Confluence policies, and is idempotent', async (t) => {
+    const { archiveStarterPolicies, isStarterPolicy, loadStarterPolicies } = await loadSrcModule<
+      typeof import('../src/services/starterPolicies.ts')
+    >('../src/services/starterPolicies.ts');
+
+    const store = createInMemoryKvsMock(t);
+    mockJiraUser(t, { accountId: 'acc-admin-1', displayName: 'Priya Admin', isAdmin: true });
+
+    const loaded = await loadStarterPolicies();
+    assert.equal(loaded.createdCount, 3);
+    assert.ok(loaded.created.every((d) => d.sourceTag === 'STARTER_PACK' && isStarterPolicy(d)));
+
+    // Also create a custom manual policy AND a Confluence-linked policy (even with a starter-like title!)
+    const manualPolicy = await createDecision(
+      {
+        title: 'Custom Manual: Internal Secret Rotation',
+        constraintSummary: 'Rotate API keys every 90 days using Vault.',
+        keywords: ['api key', 'secret'],
+        requiredTerms: ['vault'],
+        domain: 'SECURITY',
+        severity: 'HIGH',
+      },
+      { actorAccountId: 'acc-admin-1', actorDisplayName: 'Priya Admin' }
+    );
+    const confluencePolicy = await createDecision(
+      {
+        title: loaded.created[0]!.title,
+        constraintSummary: 'Confluence-backed RFC policy.',
+        keywords: ['pii'],
+        forbiddenTerms: ['mixpanel'],
+        requiredTerms: ['aes-256'],
+        domain: 'DATA_PRIVACY',
+        severity: 'HIGH',
+        confluencePageId: '9001',
+        confluencePageTitle: 'RFC-9001',
+        confluencePageVersion: 1,
+        sourceTag: 'STARTER_PACK',
+      },
+      { actorAccountId: 'acc-admin-1', actorDisplayName: 'Priya Admin' }
+    );
+    assert.equal(isStarterPolicy(manualPolicy), false);
+    assert.equal(isStarterPolicy(confluencePolicy), false);
+
+    const txBeforeArchive = store.transact.mock.callCount();
+    const archived = await archiveStarterPolicies();
+    assert.equal(archived.archivedCount, 3);
+    assert.equal(archived.alreadyEmpty, false);
+    assert.equal(store.transact.mock.callCount(), txBeforeArchive + 1);
+
+    const archiveTx = store.transactions[store.transactions.length - 1]!;
+    const writes = archiveTx.set ?? [];
+    // 3 * (policy state + decision update + audit row) + 1 registry update = 10 ops
+    assert.equal(writes.length, 10);
+
+    const auditWrites = writes.filter((w) => w.key.startsWith('audit:'));
+    assert.equal(auditWrites.length, 3);
+    for (const auditWrite of auditWrites) {
+      const ev = auditWrite.value as AuditEvent;
+      assert.equal(ev.eventType, 'DECISION_SUPERSEDED');
+      assert.equal(ev.actorAccountId, 'acc-admin-1');
+      assert.deepEqual(ev.metadata, { source: 'STARTER_PACK' });
+    }
+
+    // Starter policies are SUPERSEDED; manual and Confluence policies remain ACTIVE
+    for (const starter of loaded.created) {
+      const stored = store.kv.get(`decision:${starter.id}`) as DecisionRecord | undefined;
+      assert.equal(stored?.status, 'SUPERSEDED');
+    }
+    assert.equal((store.kv.get(`decision:${manualPolicy.id}`) as DecisionRecord).status, 'ACTIVE');
+    assert.equal((store.kv.get(`decision:${confluencePolicy.id}`) as DecisionRecord).status, 'ACTIVE');
+
+    const registry = store.entities.get('governance-state:registry') as { activeIds: string[] };
+    assert.deepEqual(registry.activeIds.sort(), [manualPolicy.id, confluencePolicy.id].sort());
+
+    // Idempotent second call: 0 KVS writes, alreadyEmpty=true
+    const txBeforeSecond = store.transact.mock.callCount();
+    const second = await archiveStarterPolicies();
+    assert.equal(second.archivedCount, 0);
+    assert.equal(second.alreadyEmpty, true);
+    assert.equal(store.transact.mock.callCount(), txBeforeSecond);
+  });
+
+  it('archiveStarterPolicies converges safely under concurrent double-click via CAS retry', async (t) => {
+    const { archiveStarterPolicies, loadStarterPolicies } = await loadSrcModule<
+      typeof import('../src/services/starterPolicies.ts')
+    >('../src/services/starterPolicies.ts');
+
+    const store = createInMemoryKvsMock(t);
+    mockJiraUser(t, { accountId: 'acc-admin-1', displayName: 'Priya Admin', isAdmin: true });
+
+    const loaded = await loadStarterPolicies();
+    assert.equal(loaded.createdCount, 3);
+
+    const [resA, resB] = await Promise.all([
+      archiveStarterPolicies(),
+      archiveStarterPolicies(),
+    ]);
+
+    assert.equal(resA.archivedCount + resB.archivedCount, 3);
+    assert.equal([resA.alreadyEmpty, resB.alreadyEmpty].filter(Boolean).length, 1);
+
+    const registry = store.entities.get('governance-state:registry') as { activeIds: string[] };
+    assert.deepEqual(registry.activeIds, []);
+
+    const supersededAudits = [...store.kv.entries()]
+      .filter(([key]) => key.startsWith('audit:'))
+      .map(([, val]) => val as AuditEvent)
+      .filter((ev) => ev.eventType === 'DECISION_SUPERSEDED');
+    assert.equal(supersededAudits.length, 3);
+  });
+
+  it('supersedeDecisionsBatch rejects Confluence-linked policies without writing to KVS', async (t) => {
+    const store = createInMemoryKvsMock(t);
+
+    const confluenceDecision = await createDecision(
+      {
+        title: 'RFC-100: Linked Policy',
+        constraintSummary: 'Enforce KMS.',
+        keywords: ['pii'],
+        requiredTerms: ['kms'],
+        domain: 'DATA_PRIVACY',
+        severity: 'HIGH',
+        confluencePageId: '10001',
+        confluencePageTitle: 'RFC-100',
+        confluencePageVersion: 1,
+      },
+      { actorAccountId: 'acc-admin-1', actorDisplayName: 'Priya Admin' }
+    );
+    const txAfterCreate = store.transact.mock.callCount();
+
+    await assert.rejects(
+      supersedeDecisionsBatch([confluenceDecision], {
+        actorAccountId: 'acc-admin-1',
+        actorDisplayName: 'Priya Admin',
+      }),
+      /Batch supersede does not support Confluence-linked policies/i
+    );
+
+    assert.equal(store.transact.mock.callCount(), txAfterCreate);
+    assert.equal(
+      (store.kv.get(`decision:${confluenceDecision.id}`) as DecisionRecord).status,
+      'ACTIVE'
+    );
+  });
 });
 
-describe('ProjectPageResolver loadStarterPolicies', () => {
-  it('enforces project visibility and admin role, and returns concise success/idempotent messages', async (t) => {
+describe('ProjectPageResolver Starter Policy Actions', () => {
+  it('loadStarterPolicies enforces project visibility and admin role, and returns concise success/idempotent messages', async (t) => {
     const { handler } = await loadSrcModule<
       typeof import('../src/resolvers/projectPageResolver.ts')
     >('../src/resolvers/projectPageResolver.ts');
@@ -431,6 +608,7 @@ describe('ProjectPageResolver loadStarterPolicies', () => {
     assert.equal(first.skippedCount, 0);
     assert.equal(first.alreadyLoaded, false);
     assert.equal(first.decisions.length, 3);
+    assert.ok(first.decisions.every((d) => d.sourceTag === 'STARTER_PACK'));
     assert.match(first.message, /Loaded 3 starter policies/i);
 
     // Second click returns alreadyLoaded message
@@ -448,6 +626,70 @@ describe('ProjectPageResolver loadStarterPolicies', () => {
     assert.equal(second.alreadyLoaded, true);
     assert.equal(second.decisions.length, 0);
     assert.match(second.message, /already active/i);
+  });
+
+  it('archiveStarterPolicies enforces project visibility and admin role, archives atomically, and returns concise idempotent messages', async (t) => {
+    const { handler } = await loadSrcModule<
+      typeof import('../src/resolvers/projectPageResolver.ts')
+    >('../src/resolvers/projectPageResolver.ts');
+
+    const store = createInMemoryKvsMock(t);
+    t.mock.method(console, 'error', () => undefined);
+
+    const loadReq = {
+      call: { functionKey: 'loadStarterPolicies', payload: {} },
+      context: { extension: { project: { key: 'FIN' } } },
+    };
+    const archiveReq = {
+      call: { functionKey: 'archiveStarterPolicies', payload: {} },
+      context: { extension: { project: { key: 'FIN' } } },
+    };
+
+    // Seed starter policies as admin
+    mockJiraUser(t, { accountId: 'acc-admin-1', displayName: 'Priya Admin', isAdmin: true, canBrowse: true });
+    const loaded = (await handler(loadReq as never)) as { ok: boolean; createdCount: number };
+    assert.equal(loaded.ok, true);
+    assert.equal(loaded.createdCount, 3);
+    const txAfterLoad = store.transact.mock.callCount();
+
+    // Admin without project visibility (canBrowse=false) is rejected before archiving
+    mockJiraUser(t, { accountId: 'acc-admin-1', displayName: 'Priya Admin', isAdmin: true, canBrowse: false });
+    const noBrowse = (await handler(archiveReq as never)) as { ok: boolean; error?: string };
+    assert.equal(noBrowse.ok, false);
+    assert.match(noBrowse.error ?? '', /verify your access to this Jira project/i);
+    assert.equal(store.transact.mock.callCount(), txAfterLoad);
+
+    // Non-admin with project visibility is rejected
+    mockJiraUser(t, { accountId: 'acc-dev-1', displayName: 'Dev User', isAdmin: false, canBrowse: true });
+    const nonAdmin = (await handler(archiveReq as never)) as { ok: boolean; error?: string };
+    assert.equal(nonAdmin.ok, false);
+    assert.match(nonAdmin.error ?? '', /Only Jira administrators can manage policies/i);
+    assert.equal(store.transact.mock.callCount(), txAfterLoad);
+
+    // Admin with project visibility archives all 3 atomically
+    mockJiraUser(t, { accountId: 'acc-admin-1', displayName: 'Priya Admin', isAdmin: true, canBrowse: true });
+    const firstArchive = (await handler(archiveReq as never)) as {
+      ok: boolean;
+      archivedCount: number;
+      alreadyEmpty: boolean;
+      message: string;
+    };
+    assert.equal(firstArchive.ok, true);
+    assert.equal(firstArchive.archivedCount, 3);
+    assert.equal(firstArchive.alreadyEmpty, false);
+    assert.match(firstArchive.message, /Archived 3 starter policies/i);
+
+    // Second call is idempotent
+    const secondArchive = (await handler(archiveReq as never)) as {
+      ok: boolean;
+      archivedCount: number;
+      alreadyEmpty: boolean;
+      message: string;
+    };
+    assert.equal(secondArchive.ok, true);
+    assert.equal(secondArchive.archivedCount, 0);
+    assert.equal(secondArchive.alreadyEmpty, true);
+    assert.match(secondArchive.message, /No active starter policies/i);
   });
 });
 

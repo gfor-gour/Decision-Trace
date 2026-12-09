@@ -215,9 +215,28 @@ function formatDate(iso?: string): string {
   }
 }
 
+const ISSUE_KEY_SAFE_RE = /^[A-Z][A-Z0-9_]{1,49}-\d{1,10}$/i;
+const STARTER_PACK_TITLES = new Set([
+  'starter: pii encryption & third-party analytics prohibition',
+  'starter: hipaa patient phi storage & audit trail mandate',
+  'starter: pci-dss cardholder tokenization & idempotent payments',
+]);
+
+function normalizeHttpsOrigin(siteUrl?: string): string | undefined {
+  if (!siteUrl) return undefined;
+  try {
+    const parsed = new URL(siteUrl.trim());
+    return parsed.protocol === 'https:' ? parsed.origin : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function buildIssueUrl(issueKey: string, siteUrl?: string): string | undefined {
-  if (!siteUrl || !issueKey) return undefined;
-  return `${siteUrl.replace(/\/$/, '')}/browse/${issueKey}`;
+  const origin = normalizeHttpsOrigin(siteUrl);
+  const trimmedKey = issueKey.trim();
+  if (!origin || !ISSUE_KEY_SAFE_RE.test(trimmedKey)) return undefined;
+  return `${origin}/browse/${encodeURIComponent(trimmedKey)}`;
 }
 
 function prGatePresentation(status: ScanStatus): {
@@ -228,6 +247,13 @@ function prGatePresentation(status: ScanStatus): {
   if (status === 'ALIGNED') return { label: 'Ready for PR', appearance: 'success' };
   if (status === 'NO_POLICIES') return { label: 'No policies active', appearance: 'default' };
   return { label: 'Check unavailable', appearance: 'moved' };
+}
+
+function isStarterPackDecision(d: DecisionRecord): boolean {
+  return (
+    !d.confluencePageId &&
+    (d.sourceTag === 'STARTER_PACK' || STARTER_PACK_TITLES.has(d.title.trim().toLowerCase()))
+  );
 }
 
 const ProjectPageApp = (): React.ReactElement => {
@@ -602,6 +628,56 @@ const ProjectPageApp = (): React.ReactElement => {
     }
   };
 
+  const handleArchiveStarterPolicies = async (): Promise<void> => {
+    if (busyKey !== null || loading) return;
+    setBusyKey('archive-starter');
+    setBanner(null);
+    try {
+      const res = await callResolver<{
+        ok: boolean;
+        archivedCount?: number;
+        alreadyEmpty?: boolean;
+        message?: string;
+        error?: string;
+      }>('archiveStarterPolicies', {});
+      if (!res.ok) {
+        setBanner({
+          appearance: 'error',
+          title: 'Could not archive starter policies',
+          body: res.error || 'Unable to archive starter policies. Try again.',
+        });
+        return;
+      }
+      await loadDashboard(spaceFilter);
+      if (res.alreadyEmpty || !res.archivedCount) {
+        setBanner({
+          appearance: 'information',
+          title: 'No starter policies to archive',
+          body: res.message || 'No active starter policies were found to archive.',
+        });
+      } else {
+        setBanner({
+          appearance: 'success',
+          title: 'Starter policies archived',
+          body:
+            res.message ||
+            `Archived ${res.archivedCount} starter ${res.archivedCount === 1 ? 'policy' : 'policies'}.`,
+        });
+      }
+    } catch (error) {
+      setBanner({
+        appearance: 'error',
+        title: 'Could not archive starter policies',
+        body:
+          error instanceof Error
+            ? error.message
+            : 'Unable to archive starter policies. Try again.',
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   const handleCreateManual = async (): Promise<void> => {
     setBusyKey('create-manual');
     setModalError(null);
@@ -669,6 +745,7 @@ const ProjectPageApp = (): React.ReactElement => {
 
   const decisions = data?.decisions ?? [];
   const activeDecisions = decisions.filter((d) => d.status === 'ACTIVE');
+  const activeStarterDecisions = activeDecisions.filter(isStarterPackDecision);
   const decisionsById = new Map(decisions.map((d) => [d.id, d]));
   const activeDecisionsById = new Map(activeDecisions.map((d) => [d.id, d]));
   const filteredDecisions =
@@ -1048,6 +1125,16 @@ const ProjectPageApp = (): React.ReactElement => {
                       Create a policy
                     </Button>
                   )}
+                  {canManagePolicies && activeStarterDecisions.length > 0 && (
+                    <LoadingButton
+                      appearance="subtle"
+                      isLoading={busyKey === 'archive-starter'}
+                      isDisabled={busyKey !== null || loading}
+                      onClick={() => void handleArchiveStarterPolicies()}
+                    >
+                      Archive starter policies
+                    </LoadingButton>
+                  )}
                 </Inline>
 
                 {filteredDecisions.length === 0 ? (
@@ -1080,7 +1167,10 @@ const ProjectPageApp = (): React.ReactElement => {
                                 <Text size="small" color="color.text.subtle">
                                   {d.constraintSummary}
                                 </Text>
-                                <Inline space="space.100" alignBlock="center">
+                                <Inline space="space.100" alignBlock="center" shouldWrap>
+                                  {isStarterPackDecision(d) && (
+                                    <Lozenge appearance="new">Starter pack</Lozenge>
+                                  )}
                                   {rfcHref && (
                                     <Link href={rfcHref} openNewTab>
                                       {d.confluencePageVersion === undefined

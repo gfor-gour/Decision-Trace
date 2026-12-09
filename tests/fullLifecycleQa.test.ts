@@ -7,7 +7,9 @@ import type { DashboardResponse } from '../src/resolvers/projectPageResolver.ts'
 import type { IssueGovernancePayload } from '../src/resolvers/issuePanelResolver.ts';
 import type { PolicyImpactSummary } from '../src/services/policyImpactService.ts';
 import type {
+  BylineDynamicProperties,
   CheckDecisionConflictsActionOutput,
+  ConfluenceBylineDetailsResponse,
   DecisionRecord,
   ExceptionRecord,
   ListActiveDecisionsActionOutput,
@@ -132,6 +134,7 @@ async function loadSrcModules() {
     const [
       projectPageResolver,
       issuePanelResolver,
+      confluenceBylineResolver,
       checkDecisionConflicts,
       listActiveDecisions,
       requestDecisionException,
@@ -139,6 +142,7 @@ async function loadSrcModules() {
     ] = await Promise.all([
       import('../src/resolvers/projectPageResolver.ts'),
       import('../src/resolvers/issuePanelResolver.ts'),
+      import('../src/resolvers/confluenceBylineResolver.ts'),
       import('../src/actions/checkDecisionConflicts.ts'),
       import('../src/actions/listActiveDecisions.ts'),
       import('../src/actions/requestDecisionException.ts'),
@@ -147,6 +151,8 @@ async function loadSrcModules() {
     return {
       projectPageHandler: projectPageResolver.handler,
       issuePanelHandler: issuePanelResolver.handler,
+      bylineHandler: confluenceBylineResolver.handler,
+      bylineDynamicProperties: confluenceBylineResolver.getDynamicProperties,
       checkDecisionConflicts: checkDecisionConflicts.handler,
       listActiveDecisions: listActiveDecisions.handler,
       requestDecisionException: requestDecisionException.handler,
@@ -666,6 +672,16 @@ function issuePanelRequest(
     context: {
       cloudId: TEST_CLOUD_ID,
       extension: { issue: { key: issueKey } },
+    },
+  } as never;
+}
+
+function bylineDetailsRequest(pageId: string, contentType = 'page') {
+  return {
+    call: { functionKey: 'getBylineDetails', payload: {} },
+    context: {
+      cloudId: TEST_CLOUD_ID,
+      extension: { content: { id: pageId, type: contentType } },
     },
   } as never;
 }
@@ -1492,5 +1508,296 @@ describe('DecisionTrace Full-Lifecycle End-to-End Integration QA', () => {
         `Expected audit trail to contain ${expectedEventType}`
       );
     }
+  });
+
+  it('verifies seamless Starter Policies -> Archive Starter Policies -> Confluence RFC Import -> Byline Active v1 -> Edit v1->v2 Sync Needed & Live Impact -> Jira Activate v2 -> Byline Active v2', async (t) => {
+    const {
+      projectPageHandler,
+      issuePanelHandler,
+      bylineHandler,
+      bylineDynamicProperties,
+    } = await loadSrcModules();
+
+    t.mock.method(console, 'error', () => undefined);
+    t.mock.method(console, 'warn', () => undefined);
+    t.mock.method(console, 'log', () => undefined);
+
+    const store = createFullKvsMock(t);
+
+    const accountA: MockUser = {
+      accountId: 'acc-lead-a',
+      displayName: 'Alex Rivera',
+      isAdmin: true,
+      canBrowse: true,
+    };
+    const accountB: MockUser = {
+      accountId: 'acc-security-b',
+      displayName: 'Priya Nair',
+      isAdmin: true,
+      canBrowse: true,
+    };
+
+    const rfc9001V1Html = [
+      '<p>Domain: DATA_PRIVACY</p>',
+      '<p>Severity: HIGH</p>',
+      '<p>Decision: Customer PII onboarding and analytics workloads must encrypt data at rest with AES-256 and KMS and must never send events to Mixpanel.</p>',
+      '<p>Keywords: pii, customer data, onboarding, analytics</p>',
+      '<p>Forbidden Terms: mixpanel</p>',
+      '<p>Required Guardrails: aes-256, kms</p>',
+    ].join('\n');
+
+    const rfc9001V2Html = [
+      '<p>Domain: DATA_PRIVACY</p>',
+      '<p>Severity: HIGH</p>',
+      '<p>Decision: Customer PII onboarding and analytics workloads must encrypt data at rest with AES-256 and KMS, enforce EU residency in eu-central-1 or eu-west-1, and must never send events to Mixpanel.</p>',
+      '<p>Keywords: pii, customer data, onboarding, analytics</p>',
+      '<p>Forbidden Terms: mixpanel</p>',
+      '<p>Required Guardrails: aes-256, kms, eu-central-1 OR eu-west-1</p>',
+    ].join('\n');
+
+    const env = createForgeEnvironmentMock(t, {
+      activeUser: accountB,
+      usersById: {
+        [accountA.accountId]: accountA,
+        [accountB.accountId]: accountB,
+      },
+      issues: [
+        {
+          id: '10001',
+          key: 'GFG-1',
+          projectKey: PROJECT_KEY,
+          summary: 'Stream customer onboarding PII events to Mixpanel',
+          description:
+            'Emit customer PII payload directly to Mixpanel third-party analytics from the signup API worker without encryption.',
+          updated: '2026-12-09T10:01:00.000Z',
+        },
+        {
+          id: '10002',
+          key: 'GFG-2',
+          projectKey: PROJECT_KEY,
+          summary: 'Unrelated billing invoice PDF layout tweak',
+          description: 'Adjust line-item column padding on generated invoice PDFs.',
+          updated: '2026-12-09T10:02:00.000Z',
+        },
+        {
+          id: '10003',
+          key: 'GFG-3',
+          projectKey: PROJECT_KEY,
+          summary: 'Encrypted customer PII onboarding analytics without EU pinning',
+          description:
+            'Store customer PII onboarding analytics encrypted at rest with AES-256 via AWS KMS and zero third-party trackers.',
+          updated: '2026-12-09T10:03:00.000Z',
+        },
+      ],
+      confluencePages: [
+        {
+          id: '9001',
+          title: 'RFC-9001: EU Customer PII Residency & Encryption',
+          spaceId: 'space-comp-1',
+          status: 'current',
+          ownerId: accountB.accountId,
+          authorId: accountB.accountId,
+          versionNumber: 1,
+          storageHtml: rfc9001V1Html,
+          webui: '/spaces/COMP/pages/9001',
+        },
+      ],
+    });
+
+    // STEP 1: Load Starter Policies -> 3 active starter policies with STARTER_PACK provenance.
+    env.setActiveUser(accountB);
+    const starterLoad = (await projectPageHandler(
+      projectRequest('loadStarterPolicies')
+    )) as { ok: boolean; createdCount: number; decisions: DecisionRecord[] };
+    assert.equal(starterLoad.ok, true);
+    assert.equal(starterLoad.createdCount, 3);
+    assert.ok(starterLoad.decisions.every((d) => d.sourceTag === 'STARTER_PACK'));
+
+    // Before RFC import, Confluence byline reports neutral / UNTRACKED with structured RFC detection.
+    const preImportBadge: BylineDynamicProperties = await bylineDynamicProperties({
+      extension: { content: { id: '9001', type: 'page' } },
+    });
+    assert.equal(preImportBadge.title, 'DecisionTrace');
+
+    const preImportByline = (await bylineHandler(
+      bylineDetailsRequest('9001')
+    )) as ConfluenceBylineDetailsResponse;
+    assert.equal(preImportByline.ok, true);
+    assert.equal(preImportByline.state, 'UNTRACKED');
+    assert.equal(preImportByline.hasRfcStructure, true);
+
+    // STEP 2: Archive Starter Policies cleanly before transitioning to real Confluence RFCs.
+    const archiveRes = (await projectPageHandler(
+      projectRequest('archiveStarterPolicies')
+    )) as { ok: boolean; archivedCount: number; alreadyEmpty: boolean; message: string };
+    assert.equal(archiveRes.ok, true);
+    assert.equal(archiveRes.archivedCount, 3);
+    assert.equal(archiveRes.alreadyEmpty, false);
+    assert.match(archiveRes.message, /Archived 3 starter policies/i);
+
+    const postArchiveDash = (await projectPageHandler(
+      projectRequest('getDashboardData')
+    )) as DashboardResponse;
+    assert.equal(postArchiveDash.ok, true);
+    assert.equal(
+      postArchiveDash.decisions.filter((d) => d.status === 'ACTIVE').length,
+      0
+    );
+    assert.equal(
+      postArchiveDash.decisions.filter((d) => d.status === 'SUPERSEDED').length,
+      3
+    );
+
+    // STEP 3: Import Confluence RFC-9001 v1 from Jira.
+    const v1Import = (await projectPageHandler(
+      projectRequest('importConfluenceDecision', {
+        pageId: '9001',
+        expectedPageVersion: 1,
+        expectedExistingDecisionId: null,
+        refresh: false,
+      })
+    )) as { ok: boolean; created?: boolean; decision?: DecisionRecord };
+    assert.equal(v1Import.ok, true);
+    assert.equal(v1Import.created, true);
+    const v1Decision = v1Import.decision!;
+    assert.equal(v1Decision.confluencePageVersion, 1);
+
+    // STEP 4: Confluence Byline shows Active v1 + live Jira drift + Teamwork Graph.
+    const v1Badge = await bylineDynamicProperties({
+      extension: { content: { id: '9001', type: 'page' } },
+    });
+    assert.equal(v1Badge.title, 'DecisionTrace · Active v1');
+
+    const v1Byline = (await bylineHandler(
+      bylineDetailsRequest('9001')
+    )) as ConfluenceBylineDetailsResponse;
+    assert.equal(v1Byline.ok, true);
+    assert.equal(v1Byline.state, 'ACTIVE_CURRENT');
+    assert.equal(v1Byline.policy?.id, v1Decision.id);
+    assert.equal(v1Byline.policy?.activePageVersion, 1);
+    assert.equal(v1Byline.policy?.livePageVersion, 1);
+    assert.equal(v1Byline.evaluatedJiraIssueCount, 3);
+    assert.equal(v1Byline.conflictingIssueCount, 1);
+    assert.equal(v1Byline.approvedExceptionCount, 0);
+    assert.equal(v1Byline.impactedIssues.length, 1);
+    assert.equal(v1Byline.impactedIssues[0]?.issueKey, 'GFG-1');
+    assert.equal(v1Byline.impactedIssues[0]?.status, 'CONFLICT');
+    assert.equal(v1Byline.graphContext.available, true);
+    assert.equal(v1Byline.graphContext.source, 'TEAMWORK_GRAPH');
+    assert.ok(v1Byline.graphContext.teams.some((team) => team.title === 'Security Architecture'));
+
+    // Approve a v1-pinned exception on GFG-1 (Account A requests -> Account B approves).
+    env.setActiveUser(accountA);
+    const excReq = (await issuePanelHandler(
+      issuePanelRequest('GFG-1', 'requestException', {
+        decisionId: v1Decision.id,
+        justification: 'Approved v1 migration window for Mixpanel worker decommissioning.',
+      })
+    )) as { ok: boolean; exception?: ExceptionRecord };
+    assert.equal(excReq.ok, true);
+    const v1ExceptionId = excReq.exception!.id;
+
+    env.setActiveUser(accountB);
+    const excApprove = (await projectPageHandler(
+      projectRequest('resolveExceptionFromDashboard', {
+        issueKey: 'GFG-1',
+        exceptionId: v1ExceptionId,
+        resolution: 'APPROVED',
+      })
+    )) as { ok: boolean; exception?: ExceptionRecord };
+    assert.equal(excApprove.ok, true);
+    assert.equal(excApprove.exception?.status, 'APPROVED');
+
+    const v1BylineWithException = (await bylineHandler(
+      bylineDetailsRequest('9001')
+    )) as ConfluenceBylineDetailsResponse;
+    assert.equal(v1BylineWithException.state, 'ACTIVE_CURRENT');
+    assert.equal(v1BylineWithException.conflictingIssueCount, 0);
+    assert.equal(v1BylineWithException.approvedExceptionCount, 1);
+    assert.equal(v1BylineWithException.impactedIssues[0]?.issueKey, 'GFG-1');
+    assert.equal(v1BylineWithException.impactedIssues[0]?.status, 'EXCEPTION');
+    assert.equal(v1BylineWithException.impactedIssues[0]?.exceptionState, 'APPROVED');
+
+    // STEP 5: Confluence Edit v1 -> v2 -> Byline switches to Sync v1→v2 with read-only live impact preview.
+    const page9001 = env.confluencePages.get('9001')!;
+    env.confluencePages.set('9001', {
+      ...page9001,
+      versionNumber: 2,
+      storageHtml: rfc9001V2Html,
+    });
+
+    const txBeforeSyncPreview = store.transact.mock.callCount();
+    const syncBadge = await bylineDynamicProperties({
+      extension: { content: { id: '9001', type: 'page' } },
+    });
+    assert.equal(syncBadge.title, 'DecisionTrace · Sync v1→v2');
+
+    const syncByline = (await bylineHandler(
+      bylineDetailsRequest('9001')
+    )) as ConfluenceBylineDetailsResponse;
+    assert.equal(syncByline.ok, true);
+    assert.equal(syncByline.state, 'SYNC_NEEDED');
+    assert.equal(syncByline.policy?.activePageVersion, 1);
+    assert.equal(syncByline.policy?.livePageVersion, 2);
+    assert.ok(syncByline.revisionImpact, 'Expected live read-only revisionImpact in byline');
+    assert.equal(syncByline.revisionImpact.newlyConflictingCount, 1);
+    assert.equal(syncByline.revisionImpact.invalidatedExceptionCount, 1);
+    assert.equal(
+      syncByline.revisionImpact.affectedIssues.find((i) => i.issueKey === 'GFG-1')?.impactType,
+      'EXCEPTION_INVALIDATED'
+    );
+    assert.equal(
+      syncByline.revisionImpact.affectedIssues.find((i) => i.issueKey === 'GFG-1')
+        ?.invalidatedExceptionStatus,
+      'APPROVED'
+    );
+    assert.equal(
+      syncByline.revisionImpact.affectedIssues.find((i) => i.issueKey === 'GFG-3')?.impactType,
+      'NEW_CONFLICT'
+    );
+    assert.equal(
+      store.transact.mock.callCount(),
+      txBeforeSyncPreview,
+      'Byline Sync Needed preview must be strictly read-only'
+    );
+
+    // STEP 6: Jira Admin activates v2.
+    const v2Import = (await projectPageHandler(
+      projectRequest('importConfluenceDecision', {
+        pageId: '9001',
+        expectedPageVersion: 2,
+        expectedExistingDecisionId: v1Decision.id,
+        expectedExistingDecisionRevision: v1Decision.updatedAt,
+        refresh: true,
+      })
+    )) as { ok: boolean; created?: boolean; decision?: DecisionRecord };
+    assert.equal(v2Import.ok, true);
+    assert.equal(v2Import.created, true);
+    const v2Decision = v2Import.decision!;
+    assert.equal(v2Decision.confluencePageVersion, 2);
+    assert.equal(v2Decision.replacesDecisionId, v1Decision.id);
+
+    // STEP 7: Confluence Byline returns to Active v2 with live v2 conflict counts (GFG-1 + GFG-3).
+    const v2Badge = await bylineDynamicProperties({
+      extension: { content: { id: '9001', type: 'page' } },
+    });
+    assert.equal(v2Badge.title, 'DecisionTrace · Active v2');
+
+    const v2Byline = (await bylineHandler(
+      bylineDetailsRequest('9001')
+    )) as ConfluenceBylineDetailsResponse;
+    assert.equal(v2Byline.ok, true);
+    assert.equal(v2Byline.state, 'ACTIVE_CURRENT');
+    assert.equal(v2Byline.policy?.id, v2Decision.id);
+    assert.equal(v2Byline.policy?.activePageVersion, 2);
+    assert.equal(v2Byline.policy?.livePageVersion, 2);
+    assert.equal(v2Byline.revisionImpact, undefined);
+    assert.equal(v2Byline.conflictingIssueCount, 2);
+    assert.equal(v2Byline.approvedExceptionCount, 0);
+    assert.deepEqual(
+      v2Byline.impactedIssues.map((i) => i.issueKey).sort(),
+      ['GFG-1', 'GFG-3']
+    );
+    assert.ok(v2Byline.impactedIssues.every((i) => i.status === 'CONFLICT'));
   });
 });

@@ -2,6 +2,7 @@ export type DecisionSeverity = 'HIGH' | 'MEDIUM' | 'LOW';
 
 export type DecisionStatus = 'ACTIVE' | 'SUPERSEDED';
 export type RequiredControlMode = 'ALL' | 'ANY';
+export type DecisionSourceTag = 'STARTER_PACK';
 
 export type DecisionDomain =
   | 'SECURITY'
@@ -29,6 +30,7 @@ export interface DecisionRecord {
   domain: DecisionDomain;
   severity: DecisionSeverity;
   status: DecisionStatus;
+  sourceTag?: DecisionSourceTag;
   ownerAccountId?: string;
   ownerDisplayName?: string;
   registeredByAccountId?: string;
@@ -52,6 +54,7 @@ export interface CreateDecisionInput {
   requiredControlMode?: RequiredControlMode;
   domain: DecisionDomain;
   severity: DecisionSeverity;
+  sourceTag?: DecisionSourceTag;
   ownerAccountId?: string;
   ownerDisplayName?: string;
   registeredByAccountId?: string;
