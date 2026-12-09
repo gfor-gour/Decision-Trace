@@ -729,4 +729,39 @@ describe('DecisionTrace Deterministic Conflict Engine', () => {
       ['FORBIDDEN_PATTERN', 'MISSING_REQUIRED_GUARDRAIL']
     );
   });
+
+  it('suppresses coordinated avoidance and remediation lists without allowing positive adoption or cancelled remediation', () => {
+    const avoided = evaluateTextAgainstDecisions({
+      targetLabel: 'FIN-24',
+      text: 'Record customer onboarding PII events encrypted at rest with AES-256 and KMS without using any external event collector or Mixpanel.',
+      decisions: SAMPLE_DECISIONS,
+    });
+    assert.equal(avoided.status, 'ALIGNED');
+    assert.equal(avoided.matchedDecisions.length, 0);
+
+    const removedList = evaluateTextAgainstDecisions({
+      targetLabel: 'FIN-25',
+      text: 'Customer PII cleanup: remove Mixpanel, Segment, and Google Analytics while keeping AES-256 and KMS encrypted at rest.',
+      decisions: SAMPLE_DECISIONS,
+    });
+    assert.equal(removedList.status, 'ALIGNED');
+    assert.equal(removedList.matchedDecisions.length, 0);
+
+    const switchedVendor = evaluateTextAgainstDecisions({
+      targetLabel: 'FIN-26',
+      text: 'Customer PII cleanup: removed Mixpanel and enabled Segment with AES-256 and KMS encrypted at rest.',
+      decisions: SAMPLE_DECISIONS,
+    });
+    assert.equal(switchedVendor.status, 'CONFLICT');
+    assert.ok(switchedVendor.matchedDecisions[0]?.matchedForbiddenTerms.includes('segment'));
+
+    const cancelledRemoval = evaluateTextAgainstDecisions({
+      targetLabel: 'FIN-27',
+      text: 'Customer PII onboarding: we will not remove Mixpanel or Segment yet, though AES-256 and KMS encrypted at rest are active.',
+      decisions: SAMPLE_DECISIONS,
+    });
+    assert.equal(cancelledRemoval.status, 'CONFLICT');
+    assert.ok(cancelledRemoval.matchedDecisions[0]?.matchedForbiddenTerms.includes('mixpanel'));
+    assert.ok(cancelledRemoval.matchedDecisions[0]?.matchedForbiddenTerms.includes('segment'));
+  });
 });

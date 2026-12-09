@@ -520,7 +520,7 @@ const IssuePanelApp = (): React.ReactElement => {
       {status === 'NO_POLICIES' && (
         <EmptyState
           header="No policies configured"
-          description="A Jira administrator can import an approved policy from Confluence in the DecisionTrace Registry."
+          description="A Jira administrator can import an approved Confluence RFC or load starter compliance policies in DecisionTrace Registry."
           primaryAction={
             canManagePolicies ? (
               <Button

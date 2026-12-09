@@ -208,3 +208,11 @@ Two independent adversarial audits (Codex `gpt-6.2-sol` + Antigravity Auditor) r
 - Wired admin-only `loadStarterPolicies` in `src/resolvers/projectPageResolver.ts` (enforcing both `requireProjectVisibility` and `requirePolicyAdministrator`) and surfaced **Load starter policies** directly in the empty-state banner of `src/frontend/projectPage.tsx`.
 - Added unit and concurrency tests in `tests/starterPolicies.test.ts` and updated `README.md` and `docs/JUDGE_SETUP_GUIDE.md`.
 
+## 12. Priority 3 — Full-Lifecycle E2E QA, Live Runtime Health & Coordinated Avoidance Fix
+
+- Verified live Forge cloud runtime health: `governance-state` `by-key` custom entity indexes are `ACTIVE` in both `development` and `production`, with zero error logs in `development`.
+- Added `tests/fullLifecycleQa.test.ts` exercising the complete real-world multi-user lifecycle end-to-end across `projectPageResolver`, `issuePanelResolver`, `issueDriftTrigger`, `checkDecisionConflicts`, `listActiveDecisions`, and `requestDecisionException` (fresh install → starter policies → drift scan → 2-account Separation of Duties + withdrawal → Confluence RFC `v1 → v2` Impact Preview → `STALE_POLICY` + `Superseded by policy update` → targeted stale recheck → MCP/Rovo fail-closed checks).
+- Fixed a real-world false positive surfaced during QA in `src/services/decisionEngine.ts`: added bounded `REMEDIATION_COORDINATED_BEFORE` handling so coordinated avoidance/remediation phrases (e.g. `"without using any external event collector or Mixpanel"` or `"remove Mixpanel, Segment, and Google Analytics"`) do not falsely flag secondary prohibited terms while still flagging positive adoption (`"removed Mixpanel and enabled Segment"`) and cancelled remediation (`"will not remove Mixpanel or Segment"`).
+- Aligned `src/frontend/issuePanel.tsx` empty-state onboarding copy with 1-click starter policies.
+
+

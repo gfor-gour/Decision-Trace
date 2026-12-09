@@ -193,9 +193,21 @@ const NEGATION_SPAN_WORD =
 const NEGATION_SEP = '(?:[ \\t]*,[ \\t]*|[ \\t]+)';
 const REMEDIATION_QUALIFIER =
   '(?:the|a|an|our|all|any|existing|legacy|old|current|remaining|vendor|third[- ]party|store|storing|stored|log|logging|logged|send|sending|sent|using)';
+const REMEDIATION_LIST_WORD =
+  '(?!(?:and|or|nor|but|yet|while|however|instead|though|although|for|to|into|from|with|via|by|in|on|at|of|use|uses|using|send|sends|sending|sent|stream|streams|streaming|emit|emits|emitting|enable|enables|enabled|enabling|allow|allows|allowing|add|adds|added|adding|keep|keeps|kept|keeping|store|stores|stored|storing|log|logs|logged|logging|write|writes|writing|dump|dumps|dumping|will|shall|must|should|plan|planned|planning)\\b)[\\p{L}\\p{N}-]+';
+const REMEDIATION_LIST_ITEM =
+  REMEDIATION_LIST_WORD + '(?:[ \\t]+' + REMEDIATION_LIST_WORD + '){0,3}';
+const REMEDIATION_LIST_JOIN =
+  '(?:[ \\t]*,[ \\t]*(?:(?:or|nor|and)[ \\t]+)?|[ \\t]+(?:or|nor|and)[ \\t]+)';
 const REMEDIATION_BEFORE = new RegExp(
   '(?<!' + TERM_BOUNDARY + ')(' + REMEDIATION_VERB + '|' + AVOIDANCE_VERB +
     ')(?:[ \\t]+' + REMEDIATION_QUALIFIER + '){0,4}[ \\t]+$',
+  'iu'
+);
+const REMEDIATION_COORDINATED_BEFORE = new RegExp(
+  '(?<!' + TERM_BOUNDARY + ')(' + REMEDIATION_VERB + '|' + AVOIDANCE_VERB +
+    ')(?:[ \\t]+' + REMEDIATION_QUALIFIER + '){0,4}[ \\t]+(?:' +
+    REMEDIATION_LIST_ITEM + REMEDIATION_LIST_JOIN + '){1,3}$',
   'iu'
 );
 const NEGATION_BEFORE = new RegExp(
@@ -237,7 +249,7 @@ function contextBefore(text: string, index: number): string {
 function findForbiddenEvidence(text: string, term: string): string | undefined {
   for (const match of matchesForTerm(text, term)) {
     const prefix = contextBefore(text, match.index!);
-    const remediation = REMEDIATION_BEFORE.exec(prefix);
+    const remediation = REMEDIATION_BEFORE.exec(prefix) ?? REMEDIATION_COORDINATED_BEFORE.exec(prefix);
     if (!remediation || VERB_CANCELLED.test(prefix.slice(0, remediation.index))) {
       return match[0];
     }
