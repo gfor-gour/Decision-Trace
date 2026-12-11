@@ -310,8 +310,14 @@ const ConfluenceBylineApp = (): React.ReactElement => {
 
         {/* Header & Status Bar */}
         <Stack space="space.075">
-          <Inline spread="space-between" alignBlock="start" shouldWrap>
-            <Heading as="h3">{policy.title}</Heading>
+          <Heading as="h3">{policy.title}</Heading>
+
+          <Inline spread="space-between" alignBlock="center" shouldWrap>
+            <Inline space="space.075" alignBlock="center" shouldWrap>
+              <Lozenge appearance={statusBadge.appearance}>{statusBadge.label}</Lozenge>
+              <Lozenge appearance="default">{formatDomainLabel(policy.domain)}</Lozenge>
+              <Lozenge appearance={severityAppearance(policy.severity)}>{policy.severity}</Lozenge>
+            </Inline>
             <LoadingButton
               appearance="subtle"
               spacing="compact"
@@ -320,12 +326,6 @@ const ConfluenceBylineApp = (): React.ReactElement => {
             >
               Refresh
             </LoadingButton>
-          </Inline>
-
-          <Inline space="space.075" alignBlock="center" shouldWrap>
-            <Lozenge appearance={statusBadge.appearance}>{statusBadge.label}</Lozenge>
-            <Lozenge appearance="default">{formatDomainLabel(policy.domain)}</Lozenge>
-            <Lozenge appearance={severityAppearance(policy.severity)}>{policy.severity}</Lozenge>
           </Inline>
 
           <Text size="small" color="color.text.subtle">
