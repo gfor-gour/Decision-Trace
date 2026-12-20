@@ -8,7 +8,8 @@
     "test": "node --experimental-strip-types --test \"tests/**/*.test.ts\"",
     "lint": "forge lint",
     "deploy:dev": "forge deploy -e development",
-    "seed": "node --experimental-strip-types scripts/seedDemoData.ts"
+    "seed": "node --experimental-strip-types scripts/seedDemoData.ts",
+    "seed:aegis": "node --experimental-strip-types scripts/seedAegisScenario.ts"
   },
   "dependencies": {
     "@forge/api": "8.6.0",

@@ -2,6 +2,23 @@
 
 DecisionTrace helps regulated FinTech and HealthTech engineering teams catch architectural and compliance drift from approved Confluence RFC policies before code is written or merged—and preview **what breaks across Jira issues and prior exceptions before activating a Confluence policy revision**. One Confluence policy, one Jira issue, and two short drafts are all you need to verify the full end-to-end flow in under five minutes.
 
+> **Everything runs on Atlassian Forge** — no external servers, no API keys, no LLM calls, and no data leaves Atlassian (`permissions.external` is empty). All checks are deterministic and quote their exact evidence. Use synthetic data only. See also the [Privacy Policy](../PRIVACY.md) and the [README](../README.md) for architecture and the 9 declared scopes.
+
+## Judge Fast Path (≈5 minutes)
+
+| # | Do this | You should see |
+| --- | --- | --- |
+| 1 | Install (Section 1) → open **DecisionTrace Registry** in a Jira project | A 5-tab control center (**Policies**, **Confluence import**, **Issue checks**, **Exceptions and audit**, **Pre-PR check**) |
+| 2 | **Load starter policies** (no-setup path) *or* publish `RFC-001` in Confluence and **Preview policy → Activate policy** (Section 2, Steps A–B) | Active policies; with starter policies, a **`Starter pack`** lozenge. With `RFC-001`, the Confluence byline shows **`DecisionTrace · Active v1`** |
+| 3 | Create the conflicting Jira issue (Section 2, Step C) and open the **DecisionTrace** issue panel | **Needs review** with `external event collector` (prohibited) and `Missing: kms`, plus Teamwork Graph owners / **Related teams** |
+| 4 | Fix the description → **Recheck issue** | **No drift found** |
+| 5 | **Request exception** → **Withdraw request** (Section 3) | **Exception pending** → **Withdrawn**; audit entry in **Exceptions and audit** |
+| 6 | Tighten `RFC-001` to v2 and **Review source version** (Section 6) | **Policy-change impact preview** (newly impacted issues, invalidated exceptions); after activation **`Stale · policy updated`** / **`Superseded by policy update`** |
+| 7 | **Pre-PR check** → **Try a conflicting draft** / **Try a compliant draft** (Section 7) | **Needs review** then **No drift found** |
+| 8 | Rovo Chat → **DecisionTrace Guardian** (Section 5) | Verdict with quoted evidence, source Confluence link, and accountability contacts |
+
+**Contents:** [1 Install](#1-install--connect-jira--confluence) · [2 Quickstart](#2-quickstart-reproduce-the-fintech-drift--remediation-flow) · [3 Separation of Duties](#3-separation-of-duties--solo-judge-exception-testing) · [4 Teamwork Graph](#4-verify-teamwork-graph-2-hop-accountability) · [5 Rovo Chat](#5-test-rovo-chat-decisiontrace-guardian) · [6 Revision Impact Preview](#step-6-recommended-differentiator-policy-revision-impact-preview) · [7 Pre-PR check & MCP](#7-test-the-draft-text-advisory-check--zero-trust-read-only-atlassian-mcp-rovomcp) · [8 Demo outline](#8-four-minute-demo-recording-outline) · [Troubleshooting](#troubleshooting) · [Checklist](#end-to-end-verification-checklist)
+
 ---
 
 ## 1. Install & Connect Jira + Confluence
@@ -46,6 +63,8 @@ Required Guardrails: aes-256, kms, encrypted at rest
    - 2-hop Teamwork Graph accountability (page owners, contributors, and **Related teams** scoped strictly to `RFC-001`).
 
 > **Optional multi-RFC FinTech + HealthTech showcase:** If you are running from source with `.env.local` configured (`ATLASSIAN_SITE_URL`, `ATLASSIAN_EMAIL`, `ATLASSIAN_API_TOKEN`, `TEST_JIRA_PROJECT_KEY`, `TEST_CONFLUENCE_SPACE_KEY`), run `npm run seed` to create **three** Confluence RFCs (**RFC-001 PII & Analytics**, **RFC-002 HIPAA Patient PHI & BAA**, **RFC-003 PCI-DSS Stripe Vault Tokenization**) and three matching Jira issues (2 conflicting, 1 aligned).
+>
+> **Optional "Aegis HealthPay" scenario (4 RFCs, 5 tickets):** `npm run seed:aegis` (idempotent—existing titles are skipped) creates **RFC-001 Customer PII Encryption & Analytics Prohibition**, **RFC-002 HIPAA Patient PHI Storage & Audit Trail Mandate**, **RFC-003 PCI-DSS Cardholder Tokenization & Idempotent Payments**, and **RFC-004 Partner Webhook Transport & Payout Settlement Integrity**, plus five Jira tickets. Import the four RFCs from **DecisionTrace Registry → Confluence import**; then expect **Needs review** on `Stream member onboarding funnel events to Mixpanel` and `Fast-track clinical patient PHI intake pilot database`, and **No drift found** on `Upgrade subscription checkout to PCI-DSS v4.0 Stripe Vault tokenization`, `Remove Mixpanel and Segment from member signup telemetry` (a remediation ticket, not a violation), and `Harden provider payout settlement webhook with TLS 1.3 and HMAC`. Adding `eu-central-1 OR eu-west-1` to the Aegis `RFC-001` guardrails (v2) demonstrates the revision impact preview. This path needs an Atlassian API token on a test site; the Fast Path above needs none.
 
 ### Step C — Trigger Real-Time Drift Detection on a Jira Issue
 
@@ -146,10 +165,10 @@ The **Pre-PR check** tab runs a deterministic **draft-text advisory check** on p
 DecisionTrace's `rovo:mcp` module exposes **only read-only advisory tools** (`check-decision-conflicts` and `list-active-decisions`)—external coding clients can never register policies, approve exceptions, or mutate Jira/Confluence state.
 
 1. In Atlassian Administration, open **Apps → Sites → `<YOUR_SITE>.atlassian.net` → Connected apps → DecisionTrace** and enable **External MCP access** for `check-decision-conflicts` and `list-active-decisions`.
-2. Add the remote Forge MCP server to Claude Code or Cursor (replace `<APP_UUID>` with the UUID from the end of `app.id` in `manifest.yml`):
+2. Add the remote Forge MCP server to Claude Code or Cursor (the UUID is the end of `app.id` in [manifest.yml](../manifest.yml); for this repository it is `aded0d23-7c57-4746-8e35-17565709cf97`—if you install your own deployment, use your own `app.id`):
 
 ```text
-https://mcp.atlassian.com/forge/<APP_UUID>
+https://mcp.atlassian.com/forge/aded0d23-7c57-4746-8e35-17565709cf97
 ```
 
 3. Complete the Atlassian OAuth prompt and select `<YOUR_SITE>.atlassian.net`.
@@ -175,6 +194,22 @@ Report the advisory verdict, exact evidence, missing controls, and Teamwork Grap
 - **3:20–4:00 — Rovo Chat & Zero-Trust MCP Draft-Text Advisory Check:** Run **Try a conflicting draft** and **Try a compliant draft** in **Pre-PR check**, ask **DecisionTrace Guardian** in Rovo Chat, and run `check-decision-conflicts` from Claude Code / Cursor.
 
 Use synthetic data only and keep the public YouTube recording under five minutes ([Codegeist rules](https://codegeist2026.devpost.com/rules)).
+
+---
+
+## Troubleshooting
+
+| Symptom | Cause / fix |
+| --- | --- |
+| **DecisionTrace Registry** is missing from the Jira project sidebar | The app is installed on the site but not visible in that project type. Open a software / business project and refresh; confirm the install in **Atlassian Administration → Apps → Sites**. |
+| **Load starter policies** banner does not appear | The banner only shows to **Jira administrators** on a site with `0` active policies. Use an admin account, or import `RFC-001` from Confluence instead. |
+| `RFC-001` is not listed under **Confluence import** | Confluence is not connected on the same site, or the page is still a draft. Publish it, give your user read access, and click refresh. |
+| **Check unavailable** | A required Jira/Confluence read failed (HTTP `401` / outage) and DecisionTrace intentionally **fails closed**. Reload and retry; confirm the Confluence connection. |
+| **Partial policy coverage** warning | One or more policy pages are restricted (`403`/`404`) for your user. Intentional: unreadable policies are excluded and the advisory stays non-green (`shouldBlockPr: true`). |
+| Related teams are empty | The page owner / contributors are not in an **Atlassian Team**. Add them to a Team (Teams directory) and recheck. |
+| Byline shows no DecisionTrace item | The page is not imported yet (untracked pages show nothing, or the **`RFC structure detected`** hint). Import and activate it in Jira first. |
+| Rovo agent or MCP tools not visible | Rovo availability / **External MCP access** must be enabled by an organization admin (Section 5 and Section 7). |
+| Cannot approve my own exception | Intended Separation of Duties—use **Withdraw request** or a second user (Section 3). |
 
 ---
 

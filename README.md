@@ -5,6 +5,8 @@
 - **100% Runs on Atlassian Forge:** Backend, conditional KVS storage, Jira & Confluence native UI Kit, Rovo Agent, and MCP server all run natively on Forge (`nodejs22.x`) with **9 minimal scopes** and **zero `permissions.external`**.
 - **Deterministic & Auditable:** All drift evaluation runs in strict TypeScript with exact quoted evidence and **zero Forge LLM calls**.
 
+> **👩‍⚖️ Judges:** start with the **[Judge Setup & Demo Guide](docs/JUDGE_SETUP_GUIDE.md)** — install steps, a 5-minute fast path with expected results, copy-paste demo data, Rovo / MCP prompts, and troubleshooting. Privacy policy: [PRIVACY.md](PRIVACY.md).
+
 ---
 
 ## Architecture Overview
@@ -130,7 +132,7 @@ Requires **Node.js `>= 22.23.4`** (verified on Node **`v24.24.0` LTS**) and **`@
 ```sh
 npm ci --ignore-scripts
 npm run typecheck   # 0 errors, zero `any`
-npm test            # 109 / 109 tests passing across 15 suites
+npm test            # 113 / 113 tests passing across 16 suites
 npm run lint        # forge lint: No issues found. (0 errors, 0 warnings)
 ```
 
